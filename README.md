@@ -12,8 +12,11 @@ Hermes Agent 插件，支持与外部 A2A (Agent-to-Agent) 协议兼容的 Agent
 
 ```bash
 git clone https://github.com/AsakuraFuuko/hermes-a2a-plugin ~/.hermes/plugins/a2a
+mkdir -p ~/.hermes/hooks
+cp -R ~/.hermes/plugins/a2a/hooks/a2a-autoload ~/.hermes/hooks/
+hermes plugins enable a2a
 
-# 重启 Gateway 自动加载
+# 重启 Gateway 后，hook 会加载插件并启动入站 A2A Server
 hermes gateway restart
 ```
 
@@ -80,6 +83,12 @@ discover_agent_card(
 ### 3. CLI 命令
 
 ```bash
+# 终端 CLI
+hermes a2a config
+hermes a2a peers
+hermes a2a server status
+
+# 会话 slash 命令
 # 查看配置
 /a2a config
 

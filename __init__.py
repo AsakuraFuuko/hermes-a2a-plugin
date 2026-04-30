@@ -28,6 +28,7 @@ Usage:
 """
 
 import sys
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -49,6 +50,15 @@ _CONFIG_FILE = _HERMES_HOME / "plugins" / "a2a" / "config.yaml"
 # Global configuration (loaded on first access)
 _config: Optional[A2APluginConfig] = None
 _auto_started: bool = False
+
+
+def _should_auto_start_server() -> bool:
+    """Return whether plugin registration should auto-start the inbound server."""
+    argv = [arg.lower() for arg in sys.argv[1:]]
+    if "gateway" in argv and "run" in argv:
+        return True
+    value = os.environ.get("HERMES_A2A_AUTO_START", "")
+    return value.lower() in {"1", "true", "yes", "on"}
 
 
 def get_config() -> A2APluginConfig:
@@ -472,8 +482,10 @@ def register(ctx):
         list_tasks_handler,
     )
 
-    # Auto-start server if configured
-    ensure_server_running()
+    # Auto-start only in gateway runtime or when explicitly requested. This keeps
+    # CLI imports/tool discovery from unexpectedly binding a local port.
+    if _should_auto_start_server():
+        ensure_server_running()
 
     # Register tools
     ctx.register_tool(

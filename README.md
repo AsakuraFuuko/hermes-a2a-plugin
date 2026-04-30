@@ -11,9 +11,10 @@ Hermes Agent 插件，支持与外部 A2A (Agent-to-Agent) 协议兼容的 Agent
 ### 安装
 
 ```bash
-# 插件已内置在 ~/.hermes/plugins/a2a/
+git clone https://github.com/AsakuraFuuko/hermes-a2a-plugin ~/.hermes/plugins/a2a
+
 # 重启 Gateway 自动加载
-Hermes gateway restart
+hermes gateway restart
 ```
 
 ### 配置
@@ -29,7 +30,6 @@ peers:
 
 server:
   enabled: true
-  mode: managed
   port: 18802
   host: 0.0.0.0
   token_env: HERMES_A2A_TOKEN
@@ -42,6 +42,11 @@ server:
 A2A_DEFAULT_TOKEN=your-example-agent-token
 HERMES_A2A_TOKEN=your-hermes-token
 ```
+
+`HERMES_A2A_TOKEN` 用于保护入站 A2A Server。只要 `server.host` 不是
+`127.0.0.1`，就应该设置这个 token。插件只会在 Hermes gateway 运行时自动启动
+入站 server；非 gateway 场景可用 `/a2a server start` 手动启动，或设置
+`HERMES_A2A_AUTO_START=true`。
 
 ---
 
@@ -193,7 +198,7 @@ peers:
 
 # Server 配置
 server:
-  enabled: true           # 是否自动启动 Server
+  enabled: true           # 是否允许启动 Server
   port: 18802
   host: 0.0.0.0
   token_env: HERMES_A2A_TOKEN
@@ -250,14 +255,21 @@ observability:
 
 ```bash
 cd ~/.hermes/plugins/a2a
-source ~/.hermes/hermes-agent/venv/bin/activate
-PYTHONPATH=~/.hermes/plugins python3 -m pytest tests/ -v
+./run_tests.sh
+```
+
+默认测试不会调用本机正在运行的 A2A peer。需要真实链路测试时再运行：
+
+```bash
+./run_tests.sh --e2e
+./run_tests.sh --protocol
 ```
 
 ### 快速验证
 
 ```bash
-PYTHONPATH=~/.hermes/plugins python3 << 'EOF'
+cd ~/.hermes/plugins/a2a
+PYTHONPATH="$(dirname "$PWD")" python3 << 'EOF'
 import a2a
 from a2a.tools import a2a_tools
 
@@ -387,7 +399,7 @@ Token: A2A_DEFAULT_TOKEN = (not set)
 echo "A2A_DEFAULT_TOKEN=your-token" >> ~/.hermes/.env
 
 # 重启 Gateway
-Hermes gateway restart
+hermes gateway restart
 ```
 
 ---

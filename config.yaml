@@ -40,7 +40,9 @@ peers:
 # ---------------------------------------------------------------------------
 # Configure Hermes as an A2A server that external agents can call.
 #
-# Note: Server is managed by Gateway Hook (auto-start on gateway startup)
+# Note: the plugin auto-starts the server during Hermes gateway runtime. For
+# non-gateway contexts, set HERMES_A2A_AUTO_START=true or start it manually with
+# /a2a server start.
 
 server:
   enabled: true  # Set to false to disable auto-start

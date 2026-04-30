@@ -371,7 +371,7 @@ if _concurrent_limiter:
 # -------------------------------------------------------------------------
 def _bootstrap_hermes_env() -> None:
     """Load .env and ensure Hermes modules are importable."""
-    hermes_home = Path.home() / ".hermes"
+    hermes_home = get_hermes_home()
     env_file = hermes_home / ".env"
     if env_file.exists():
         try:

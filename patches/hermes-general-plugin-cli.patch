@@ -1,0 +1,249 @@
+From b9ae68b656e6b0fec24f64cbe78e36a3d00a7aff Mon Sep 17 00:00:00 2001
+From: Fuuko <asakurafuko@gmail.com>
+Date: Wed, 29 Apr 2026 07:35:13 +0800
+Subject: [PATCH] fix(plugins): register general plugin cli commands
+
+---
+ hermes_cli/main.py                            | 58 ++++++++----
+ hermes_cli/plugins.py                         | 11 +++
+ hermes_logging.py                             |  5 ++
+ .../test_plugin_cli_registration.py           | 88 +++++++++++++++++++
+ tests/test_hermes_logging.py                  |  1 +
+ 5 files changed, 148 insertions(+), 15 deletions(-)
+
+diff --git a/hermes_cli/main.py b/hermes_cli/main.py
+index 607883d59..dda055461 100644
+--- a/hermes_cli/main.py
++++ b/hermes_cli/main.py
+@@ -7748,6 +7748,46 @@ def cmd_logs(args):
+     )
+ 
+ 
++def _register_plugin_cli_commands(subparsers) -> None:
++    """Register top-level CLI commands provided by plugins."""
++    def _wrap_plugin_cli_handler(handler):
++        def _run(args):
++            result = handler(args)
++            if result is not None:
++                print(result)
++        return _run
++
++    try:
++        from hermes_cli.plugins import get_plugin_cli_commands
++
++        for cmd_info in get_plugin_cli_commands():
++            plugin_parser = subparsers.add_parser(
++                cmd_info["name"],
++                help=cmd_info["help"],
++                description=cmd_info.get("description", ""),
++                formatter_class=__import__("argparse").RawDescriptionHelpFormatter,
++            )
++            cmd_info["setup_fn"](plugin_parser)
++            if cmd_info.get("handler_fn"):
++                plugin_parser.set_defaults(func=_wrap_plugin_cli_handler(cmd_info["handler_fn"]))
++    except Exception as _exc:
++        logging.getLogger(__name__).debug("General plugin CLI discovery failed: %s", _exc)
++
++    try:
++        from plugins.memory import discover_plugin_cli_commands
++
++        for cmd_info in discover_plugin_cli_commands():
++            plugin_parser = subparsers.add_parser(
++                cmd_info["name"],
++                help=cmd_info["help"],
++                description=cmd_info.get("description", ""),
++                formatter_class=__import__("argparse").RawDescriptionHelpFormatter,
++            )
++            cmd_info["setup_fn"](plugin_parser)
++    except Exception as _exc:
++        logging.getLogger(__name__).debug("Plugin CLI discovery failed: %s", _exc)
++
++
+ def main():
+     """Main entry point for hermes CLI."""
+     parser = argparse.ArgumentParser(
+@@ -9213,22 +9253,10 @@ Examples:
+ 
+     # =========================================================================
+     # Plugin CLI commands — dynamically registered by memory/general plugins.
+-    # Plugins provide a register_cli(subparser) function that builds their
+-    # own argparse tree.  No hardcoded plugin commands in main.py.
++    # Plugins provide setup functions that build their own argparse tree.  No
++    # hardcoded plugin commands in main.py.
+     # =========================================================================
+-    try:
+-        from plugins.memory import discover_plugin_cli_commands
+-
+-        for cmd_info in discover_plugin_cli_commands():
+-            plugin_parser = subparsers.add_parser(
+-                cmd_info["name"],
+-                help=cmd_info["help"],
+-                description=cmd_info.get("description", ""),
+-                formatter_class=__import__("argparse").RawDescriptionHelpFormatter,
+-            )
+-            cmd_info["setup_fn"](plugin_parser)
+-    except Exception as _exc:
+-        logging.getLogger(__name__).debug("Plugin CLI discovery failed: %s", _exc)
++    _register_plugin_cli_commands(subparsers)
+ 
+     # =========================================================================
+     # memory command
+diff --git a/hermes_cli/plugins.py b/hermes_cli/plugins.py
+index 3d514ddc1..ee90a8adb 100644
+--- a/hermes_cli/plugins.py
++++ b/hermes_cli/plugins.py
+@@ -1151,6 +1151,17 @@ def get_plugin_commands() -> Dict[str, dict]:
+     return _ensure_plugins_discovered()._plugin_commands
+ 
+ 
++def get_plugin_cli_commands() -> List[dict]:
++    """Return top-level CLI commands registered by general plugins.
++
++    Unlike slash commands from :func:`get_plugin_commands`, these are argparse
++    subcommands such as ``hermes a2a ...`` registered via
++    ``PluginContext.register_cli_command()``.
++    """
++    commands = _ensure_plugins_discovered()._cli_commands
++    return [commands[name] for name in sorted(commands)]
++
++
+ def get_plugin_toolsets() -> List[tuple]:
+     """Return plugin toolsets as ``(key, label, description)`` tuples.
+ 
+diff --git a/hermes_logging.py b/hermes_logging.py
+index 8d16e653c..641ea850b 100644
+--- a/hermes_logging.py
++++ b/hermes_logging.py
+@@ -62,6 +62,11 @@ _NOISY_LOGGERS = (
+     "websockets",
+     "charset_normalizer",
+     "markdown_it",
++    "a2a",
++    "a2a.server",
++    "a2a.server.events",
++    "a2a.server.events.event_queue",
++    "a2a.utils",
+ )
+ 
+ 
+diff --git a/tests/hermes_cli/test_plugin_cli_registration.py b/tests/hermes_cli/test_plugin_cli_registration.py
+index af923b96a..d3f7a1081 100644
+--- a/tests/hermes_cli/test_plugin_cli_registration.py
++++ b/tests/hermes_cli/test_plugin_cli_registration.py
+@@ -17,6 +17,7 @@ from unittest.mock import MagicMock
+ import pytest
+ 
+ from hermes_cli.plugins import (
++    get_plugin_cli_commands,
+     PluginContext,
+     PluginManager,
+     PluginManifest,
+@@ -62,6 +63,93 @@ class TestRegisterCliCommand:
+         ctx.register_cli_command("nocb", "test", MagicMock())
+         assert mgr._cli_commands["nocb"]["handler_fn"] is None
+ 
++    def test_get_plugin_cli_commands_returns_registered_commands(self, monkeypatch):
++        import hermes_cli.plugins as plugins_mod
++
++        mgr = PluginManager()
++        mgr._discovered = True
++        mgr._cli_commands["zcmd"] = {
++            "name": "zcmd",
++            "help": "Z command",
++            "description": "",
++            "setup_fn": MagicMock(),
++            "handler_fn": None,
++            "plugin": "test-plugin",
++        }
++        mgr._cli_commands["acmd"] = {
++            "name": "acmd",
++            "help": "A command",
++            "description": "",
++            "setup_fn": MagicMock(),
++            "handler_fn": None,
++            "plugin": "test-plugin",
++        }
++        monkeypatch.setattr(plugins_mod, "_plugin_manager", mgr)
++
++        commands = get_plugin_cli_commands()
++
++        assert [cmd["name"] for cmd in commands] == ["acmd", "zcmd"]
++
++    def test_main_registers_general_plugin_cli_command(self, monkeypatch):
++        from hermes_cli.main import _register_plugin_cli_commands
++
++        setup = MagicMock()
++        handler = MagicMock()
++        monkeypatch.setattr(
++            "hermes_cli.plugins.get_plugin_cli_commands",
++            lambda: [
++                {
++                    "name": "a2a",
++                    "help": "A2A tools",
++                    "description": "A2A command tree",
++                    "setup_fn": setup,
++                    "handler_fn": handler,
++                    "plugin": "a2a",
++                }
++            ],
++        )
++        monkeypatch.setattr("plugins.memory.discover_plugin_cli_commands", lambda: [])
++
++        parser = argparse.ArgumentParser()
++        subparsers = parser.add_subparsers(dest="command")
++
++        _register_plugin_cli_commands(subparsers)
++
++        assert "a2a" in subparsers.choices
++        setup.assert_called_once_with(subparsers.choices["a2a"])
++        args = parser.parse_args(["a2a"])
++        args.func(args)
++        handler.assert_called_once_with(args)
++
++    def test_main_prints_general_plugin_cli_handler_return(self, monkeypatch, capsys):
++        from hermes_cli.main import _register_plugin_cli_commands
++
++        setup = MagicMock()
++        handler = MagicMock(return_value="A2A status: running")
++        monkeypatch.setattr(
++            "hermes_cli.plugins.get_plugin_cli_commands",
++            lambda: [
++                {
++                    "name": "a2a",
++                    "help": "A2A tools",
++                    "description": "A2A command tree",
++                    "setup_fn": setup,
++                    "handler_fn": handler,
++                    "plugin": "a2a",
++                }
++            ],
++        )
++        monkeypatch.setattr("plugins.memory.discover_plugin_cli_commands", lambda: [])
++
++        parser = argparse.ArgumentParser()
++        subparsers = parser.add_subparsers(dest="command")
++        _register_plugin_cli_commands(subparsers)
++
++        args = parser.parse_args(["a2a"])
++        args.func(args)
++
++        assert "A2A status: running" in capsys.readouterr().out
++
+ 
+ # ── Memory plugin CLI discovery ───────────────────────────────────────────
+ 
+diff --git a/tests/test_hermes_logging.py b/tests/test_hermes_logging.py
+index c4168f79b..a1d2925f0 100644
+--- a/tests/test_hermes_logging.py
++++ b/tests/test_hermes_logging.py
+@@ -147,6 +147,7 @@ class TestSetupLogging:
+         assert logging.getLogger("openai").level >= logging.WARNING
+         assert logging.getLogger("httpx").level >= logging.WARNING
+         assert logging.getLogger("httpcore").level >= logging.WARNING
++        assert logging.getLogger("a2a.server.events.event_queue").level >= logging.WARNING
+ 
+     def test_writes_to_agent_log(self, hermes_home):
+         hermes_logging.setup_logging(hermes_home=hermes_home)
+-- 
+2.47.3
+

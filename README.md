@@ -20,6 +20,18 @@ hermes plugins enable a2a
 hermes gateway restart
 ```
 
+### 可选：启用终端 CLI 子命令
+
+默认情况下，插件可通过会话 slash 命令 `/a2a ...` 使用。若当前 Hermes
+版本尚未支持通用插件 CLI 注册，`hermes a2a ...` 需要给 Hermes core 应用
+可选补丁：
+
+```bash
+cd ~/.hermes/hermes-agent
+git apply ~/.hermes/plugins/a2a/patches/hermes-general-plugin-cli.patch
+scripts/run_tests.sh tests/hermes_cli/test_plugin_cli_registration.py tests/test_hermes_logging.py
+```
+
 ### 配置
 
 编辑 `~/.hermes/plugins/a2a/config.yaml`：

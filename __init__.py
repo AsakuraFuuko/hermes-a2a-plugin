@@ -13,7 +13,7 @@ Environment Variables:
 
 Usage:
   # Peer management
-  hermes a2a list-peers
+  hermes a2a peers
   hermes a2a add-peer <name> <url> [token_env]
   hermes a2a remove-peer <name>
 
@@ -460,6 +460,42 @@ Commands:
         return f"Unknown command: {cmd}\n\nUse /a2a help for usage."
 
 
+def _a2a_cli_handler(args):
+    """Handle ``hermes a2a`` CLI commands."""
+    from .storage.server import (
+        _server_start,
+        _server_stop,
+        _server_restart,
+        _server_status,
+    )
+
+    subcmd = getattr(args, "a2a_subcommand", None)
+
+    if subcmd == "server":
+        server_cmd = getattr(args, "server_subcommand", "status")
+        if server_cmd == "start":
+            return _server_start()
+        if server_cmd == "stop":
+            return _server_stop()
+        if server_cmd == "restart":
+            return _server_restart()
+        if server_cmd == "status":
+            return _server_status()
+        return f"Unknown server command: {server_cmd}"
+    if subcmd == "config":
+        return _show_config_text()
+    if subcmd in {"peers", "list-peers"}:
+        return _peers_list_text()
+    if subcmd == "add-peer":
+        token_env = getattr(args, "token_env", "") or ""
+        return _a2a_slash_command(
+            f"add-peer {args.name} {args.url} {token_env}".strip()
+        )
+    if subcmd == "remove-peer":
+        return _a2a_slash_command(f"remove-peer {args.name}")
+    return _a2a_slash_command("")
+
+
 # ---------------------------------------------------------------------------
 # Plugin Registration
 # ---------------------------------------------------------------------------
@@ -494,7 +530,7 @@ def register(ctx):
         schema=call_a2a_agent_schema,
         handler=call_a2a_agent_handler,
     )
-    logger.info("Registered tool: call_a2a_agent")
+    logger.debug("Registered tool: call_a2a_agent")
 
     ctx.register_tool(
         name="discover_agent_card",
@@ -502,7 +538,7 @@ def register(ctx):
         schema=discover_agent_card_schema,
         handler=discover_agent_card_handler,
     )
-    logger.info("Registered tool: discover_agent_card")
+    logger.debug("Registered tool: discover_agent_card")
 
     ctx.register_tool(
         name="get_task_status",
@@ -510,7 +546,7 @@ def register(ctx):
         schema=get_task_status_schema,
         handler=get_task_status_handler,
     )
-    logger.info("Registered tool: get_task_status")
+    logger.debug("Registered tool: get_task_status")
 
     ctx.register_tool(
         name="list_tasks",
@@ -518,7 +554,7 @@ def register(ctx):
         schema=list_tasks_schema,
         handler=list_tasks_handler,
     )
-    logger.info("Registered tool: list_tasks")
+    logger.debug("Registered tool: list_tasks")
 
     # Register slash command
     ctx.register_command(
@@ -526,7 +562,7 @@ def register(ctx):
         handler=_a2a_slash_command,
         description="A2A plugin commands — peers, config, server",
     )
-    logger.info("Registered command: /a2a")
+    logger.debug("Registered command: /a2a")
 
     # Register skills
     skills_dir = Path(__file__).parent / "skills"
@@ -535,46 +571,15 @@ def register(ctx):
             skill_md = child / "SKILL.md"
             if child.is_dir() and skill_md.exists():
                 ctx.register_skill(child.name, skill_md)
-                logger.info(f"Registered skill: {child.name}")
-
-    # Register CLI commands
-    def a2a_cli_handler(args):
-        """Handle 'hermes a2a' CLI command."""
-        from .storage.server import (
-            _server_start,
-            _server_stop,
-            _server_restart,
-            _server_status,
-        )
-
-        subcmd = getattr(args, "a2a_subcommand", None)
-
-        if subcmd == "server":
-            server_cmd = getattr(args, "server_subcommand", "status")
-            if server_cmd == "start":
-                return _server_start()
-            elif server_cmd == "stop":
-                return _server_stop()
-            elif server_cmd == "restart":
-                return _server_restart()
-            elif server_cmd == "status":
-                return _server_status()
-            else:
-                return f"Unknown server command: {server_cmd}"
-        elif subcmd == "config":
-            return _show_config_text()
-        elif subcmd == "peers":
-            return _peers_list_text()
-        else:
-            return _a2a_slash_command("")
+                logger.debug(f"Registered skill: {child.name}")
 
     ctx.register_cli_command(
         name="a2a",
         help="A2A plugin commands — peers, config, server management",
         setup_fn=_setup_argparse,
-        handler_fn=a2a_cli_handler,
+        handler_fn=_a2a_cli_handler,
     )
-    logger.info("Registered CLI command: hermes a2a")
+    logger.debug("Registered CLI command: hermes a2a")
 
 
 def _setup_argparse(subparser):
@@ -586,6 +591,13 @@ def _setup_argparse(subparser):
     # Subcommands
     subs = subparser.add_subparsers(dest="a2a_subcommand")
     subs.add_parser("peers", help="List configured A2A peers")
+    subs.add_parser("list-peers", help="List configured A2A peers")
+    add_peer = subs.add_parser("add-peer", help="Add a configured A2A peer")
+    add_peer.add_argument("name", help="Peer name")
+    add_peer.add_argument("url", help="A2A server URL")
+    add_peer.add_argument("token_env", nargs="?", default="", help="Environment variable containing the peer token")
+    remove_peer = subs.add_parser("remove-peer", help="Remove a configured A2A peer")
+    remove_peer.add_argument("name", help="Peer name")
     subs.add_parser("config", help="Show A2A configuration")
 
     # Server management with nested subcommands

@@ -95,12 +95,17 @@ discover_agent_card(
 ### 3. CLI 命令
 
 ```bash
-# 终端 CLI
+# 终端 CLI（推荐）
 hermes a2a config
 hermes a2a peers
+hermes a2a add-peer <name> <url> [token_env]
+hermes a2a remove-peer <name>
+hermes a2a server start
+hermes a2a server stop
+hermes a2a server restart
 hermes a2a server status
 
-# 会话 slash 命令
+# 会话 slash 命令（兼容入口）
 # 查看配置
 /a2a config
 
@@ -384,10 +389,10 @@ Error: Peer 'xxx' not found
 **解决**:
 ```bash
 # 查看配置的 Peers
-/a2a list-peers
+hermes a2a peers
 
 # 添加 Peer
-/a2a add-peer <name> <url> [token_env]
+hermes a2a add-peer <name> <url> [token_env]
 ```
 
 ### 问题 2: Server 未启动
@@ -399,10 +404,10 @@ Error: Peer 'xxx' not found
 **解决**:
 ```bash
 # 手动启动
-/a2a server start
+hermes a2a server start
 
 # 检查状态
-/a2a server status
+hermes a2a server status
 ```
 
 ### 问题 3: Token 未设置

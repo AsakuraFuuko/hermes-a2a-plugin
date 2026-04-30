@@ -12,6 +12,7 @@ provides_skills:
   - a2a-agent-calling
 
 provides_commands:
+  - a2a peers
   - a2a list-peers
   - a2a add-peer
   - a2a remove-peer

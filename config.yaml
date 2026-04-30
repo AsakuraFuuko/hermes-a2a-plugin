@@ -206,15 +206,19 @@ observability:
 # ---------------------------------------------------------------------------
 #
 # CLI Commands:
-#   hermes a2a config          # Show current configuration
-#   hermes a2a list-peers      # List configured peers
-#   hermes a2a server status   # Check server status
-#   hermes a2a server start    # Start A2A server
-#   hermes a2a server stop     # Stop A2A server
+#   hermes a2a config                         # Show current configuration
+#   hermes a2a peers                          # List configured peers
+#   hermes a2a add-peer <name> <url> [env]    # Add a peer
+#   hermes a2a remove-peer <name>             # Remove a peer
+#   hermes a2a server status                  # Check server status
+#   hermes a2a server start                   # Start A2A server
+#   hermes a2a server stop                    # Stop A2A server
 #
-# Slash Commands (Feishu):
+# Slash Commands (session compatibility):
 #   /a2a config
 #   /a2a list-peers
+#   /a2a add-peer <name> <url> [token_env]
+#   /a2a remove-peer <name>
 #   /a2a server status
 #   /a2a server start
 #   /a2a server stop

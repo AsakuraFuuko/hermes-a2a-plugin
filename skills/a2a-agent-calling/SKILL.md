@@ -336,7 +336,6 @@ When validating A2A functionality, test in this order:
 
 ## Related
 
-- Wiki: `concepts/hermes-example-agent-a2a-bridge-status.md`
-- Skill: `hermes-example-agent-a2a-bridge`
 - Plugin config: `~/.hermes/plugins/a2a/config.yaml`
-- Cleanup report: `analysis/a2a-plugin-cleanup-20260417.md`
+- Server config reference: `~/.hermes/plugins/a2a/SERVER_CONFIG.md`
+- Test guide: `~/.hermes/plugins/a2a/TESTING.md`

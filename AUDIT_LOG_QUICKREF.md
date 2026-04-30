@@ -9,7 +9,7 @@ export A2A_AUDIT_LOG_PATH=~/.hermes/logs/a2a-audit.jsonl
 export A2A_AUDIT_LOG_LEVEL=info
 
 # 重启 Gateway
-systemctl --user restart hermes-gateway
+hermes gateway restart
 ```
 
 ## 📊 事件类型
@@ -82,8 +82,9 @@ with AuditContext(logger, method="message/send", request_body=data, request_id="
 
 ## 📚 完整文档
 
-- **实现文档**: `analysis/a2a-audit-log-implementation.md`
+- **实现模块**: `observability/audit_log.py`
+- **Server 配置**: `SERVER_CONFIG.md`
 
 ---
 
-*快速参考 | 2026-04-17*
+*快速参考 | 2026-04-30*

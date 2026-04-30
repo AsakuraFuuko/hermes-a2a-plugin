@@ -1,8 +1,8 @@
 # A2A Plugin 测试套件
 
 **版本**: v2.3.0
-**日期**: 2026-04-17
-**状态**: ✅ 48 个测试通过
+**日期**: 2026-04-30
+**状态**: ✅ 79 个默认测试通过，2 个 live 测试跳过
 
 ---
 
@@ -13,9 +13,11 @@
 | **Core Types** | `test_core_types.py` | 11 | ✅ |
 | **Core Utils** | `test_core_utils.py` | 12 | ✅ |
 | **Storage Peers** | `test_storage_peers.py` | 13 | ✅ |
+| **Config / Runtime** | `test_config_*.py`, `test_server_runtime.py` | 6 | ✅ |
+| **Resilience / Observability** | `test_circuit_breaker.py`, `test_audit_*.py`, `test_streaming_cleanup.py` | 23 | ✅ |
 | **Integration** | `test_integration.py` | 10 (2 skipped) | ✅ |
-| **E2E** | `test_e2e.py` | 3 | ✅ |
-| **总计** | **5 文件** | **49** | **✅ 48 passed, 2 skipped** |
+| **Live / Protocol** | `test_e2e.py`, `test_protocol_regression_integration.py` | 需要显式运行 | 可选 |
+| **总计** | **13 文件** | **79 passed, 2 skipped, 3 deselected** | ✅ |
 
 ---
 
@@ -25,8 +27,7 @@
 
 ```bash
 cd ~/.hermes/plugins/a2a
-source ~/.hermes/hermes-agent/venv/bin/activate
-PYTHONPATH=~/.hermes/plugins python3 -m pytest tests/ -v
+./run_tests.sh
 ```
 
 ### 运行特定测试
@@ -38,8 +39,11 @@ python3 -m pytest tests/test_core_*.py tests/test_storage_*.py -v
 # 集成测试
 python3 -m pytest tests/test_integration.py -v
 
-# 端到端测试
-python3 -m pytest tests/test_e2e.py -v -m e2e
+# 端到端测试，需要真实 server/peer
+./run_tests.sh --e2e
+
+# 协议回归测试，需要真实 server
+./run_tests.sh --protocol
 ```
 
 ### 使用测试脚本
@@ -68,11 +72,19 @@ python3 -m pytest tests/test_e2e.py -v -m e2e
 ```
 tests/
 ├── __init__.py
+├── test_audit_log.py
+├── test_audit_middleware.py
+├── test_circuit_breaker.py
+├── test_config_first_factories.py
+├── test_config_parser.py
 ├── test_core_types.py      # Core 类型测试 (11 tests)
 ├── test_core_utils.py      # Core 工具测试 (12 tests)
-├── test_storage_peers.py   # Storage 测试 (13 tests)
 ├── test_integration.py     # 集成测试 (10 tests)
-└── test_e2e.py             # E2E 测试 (3 tests)
+├── test_protocol_regression_integration.py
+├── test_server_runtime.py
+├── test_storage_peers.py   # Storage 测试 (13 tests)
+├── test_streaming_cleanup.py
+└── test_e2e.py             # Live E2E 测试
 ```
 
 ---
@@ -354,10 +366,10 @@ class TestNewFeature:
 
 ## 🎉 测试结果
 
-**最新运行**: 2026-04-17 09:XX
+**最新运行**: 2026-04-30
 
 ```
-======================== 48 passed, 2 skipped in 21.14s ========================
+================= 79 passed, 2 skipped, 3 deselected in 1.76s ==================
 ```
 
 **状态**: ✅ 所有测试通过
@@ -365,4 +377,4 @@ class TestNewFeature:
 ---
 
 **维护者**: A2A Plugin contributors
-**最后更新**: 2026-04-17
+**最后更新**: 2026-04-30

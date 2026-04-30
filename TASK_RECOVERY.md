@@ -1,7 +1,7 @@
 # 任务恢复 (Task Recovery) 配置说明
 
-**版本**: v2.4.2
-**日期**: 2026-04-17
+**版本**: v2.3.0
+**日期**: 2026-04-30
 
 ---
 
@@ -165,10 +165,10 @@ kill -9 <pid>
 ls -la ~/.hermes/plugins/a2a/recovery/
 
 # 4. 重启 Server
-python3 server.py
+/a2a server restart
 
 # 5. 查看自动恢复日志
-tail -f ~/.hermes/logs/a2a-server.log | grep "recover"
+tail -f ~/.hermes/logs/a2a_server.log | grep "recover"
 ```
 
 ### 场景 3: 手动恢复任务
@@ -242,7 +242,7 @@ chmod 755 ~/.hermes/plugins/a2a/recovery
 **检查**:
 ```bash
 # 查看日志
-grep "checkpoint" ~/.hermes/logs/a2a-server.log
+grep "checkpoint" ~/.hermes/logs/a2a_server.log
 
 # 检查配置
 echo $A2A_TASK_RECOVERY_SAVE_INTERVAL
@@ -371,9 +371,8 @@ groups:
 - **健康检查**: `PEER_HEALTH_CHECK.md`
 - **Server 配置**: `SERVER_CONFIG.md`
 - **快速参考**: `QUICK_REFERENCE.md`
-- **Wiki**: `concepts/a2a-task-recovery.md`
 
 ---
 
 **维护者**: A2A Plugin contributors
-**最后更新**: 2026-04-17
+**最后更新**: 2026-04-30

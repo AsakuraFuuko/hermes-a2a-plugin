@@ -83,9 +83,9 @@ python3 tests/test_circuit_breaker.py
 
 ## 📚 完整文档
 
-- **实现文档**: `analysis/a2a-circuit-breaker-implementation.md`
-- **实现指南**: `analysis/a2a-p1-features-implementation-guide.md`
+- **实现模块**: `resilience/circuit_breaker.py`
+- **Server 配置**: `SERVER_CONFIG.md`
 
 ---
 
-*快速参考 | 2026-04-17*
+*快速参考 | 2026-04-30*

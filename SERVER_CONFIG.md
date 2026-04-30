@@ -1,7 +1,11 @@
 # A2A Server 配置说明
 
 **版本**: v2.3.0
-**日期**: 2026-04-17
+**日期**: 2026-04-30
+
+> 推荐通过 `~/.hermes/plugins/a2a/config.yaml` 配置 server，并使用
+> `/a2a server start|stop|restart|status` 或 gateway startup hook 管理进程。
+> 下面的环境变量仍可作为运行时覆盖或直接运行 `server.py` 时使用。
 
 ---
 
@@ -147,6 +151,10 @@ Traceback (most recent call last):
 ### 1. 生产环境配置
 
 ```bash
+# 推荐先写入 ~/.hermes/plugins/a2a/config.yaml 和 ~/.hermes/.env，
+# 然后通过 managed server 启动。
+/a2a server restart
+
 # 设置日志级别
 export A2A_SERVER_LOG_LEVEL=WARNING
 
@@ -211,4 +219,4 @@ export HERMES_A2A_TIMEOUT=300
 ---
 
 **维护者**: A2A Plugin contributors
-**最后更新**: 2026-04-17
+**最后更新**: 2026-04-30

@@ -1,7 +1,7 @@
 # A2A Server 配置快速参考
 
-**版本**: v2.4.0
-**更新日期**: 2026-04-17
+**版本**: v2.3.0
+**更新日期**: 2026-04-30
 
 ---
 
@@ -10,7 +10,11 @@
 ### 基础启动
 
 ```bash
-python3 server.py --port 18802 --host 0.0.0.0
+# 推荐：通过插件管理命令启动 managed server
+/a2a server start
+
+# 或启用 gateway startup hook 后重启 Gateway 自动启动
+hermes gateway restart
 ```
 
 ### 生产环境启动
@@ -22,7 +26,7 @@ export A2A_SERVER_RATE_LIMIT_ENABLED=true
 export A2A_SERVER_CIRCUIT_BREAKER_ENABLED=true
 export A2A_SERVER_CONCURRENT_LIMIT_ENABLED=true
 
-python3 server.py --port 18802 --host 0.0.0.0 --token $HERMES_A2A_TOKEN
+/a2a server start
 ```
 
 ---
@@ -80,7 +84,7 @@ curl http://127.0.0.1:18802/health | jq
 ```json
 {
   "status": "ok",
-  "version": "2.4.0",
+  "version": "2.3.0",
   "uptime_seconds": 3600.5,
   "metrics": {...},
   "circuit_breaker": {...},
@@ -179,13 +183,13 @@ curl http://127.0.0.1:18802/health | jq .circuit_breaker
 netstat -tlnp | grep 18802
 
 # 检查日志
-tail -f ~/.hermes/logs/a2a-server.log
+tail -f ~/.hermes/logs/a2a_server.log
 ```
 
 **解决**:
 ```bash
-# 更换端口
-python3 server.py --port 18803
+# 更换端口：编辑 ~/.hermes/plugins/a2a/config.yaml 后重启
+/a2a server restart
 ```
 
 ### 问题 2: 请求被拒绝
@@ -278,9 +282,8 @@ groups:
 
 ## 📚 相关文档
 
-- **完整改进报告**: `a2a-server-complete-improvements.md`
 - **配置说明**: `SERVER_CONFIG.md`
-- **Wiki**: `concepts/a2a-server-improvements.md`
+- **测试说明**: `TESTING.md`
 
 ---
 

@@ -60,8 +60,8 @@ HERMES_A2A_TOKEN=your-hermes-token
 
 `HERMES_A2A_TOKEN` 用于保护入站 A2A Server。只要 `server.host` 不是
 `127.0.0.1`，就应该设置这个 token。插件只会在 Hermes gateway 运行时自动启动
-入站 server；非 gateway 场景可用 `/a2a server start` 手动启动，或设置
-`HERMES_A2A_AUTO_START=true`。
+入站 server；非 gateway 场景可用 `/a2a server start` 或 `hermes a2a server start`
+手动启动。
 
 ---
 
@@ -265,7 +265,7 @@ observability:
     max_size_mb: 10
   metrics:
     enabled: false
-    path: /a2a/metrics
+    path: /metrics
 ```
 
 ---
@@ -292,18 +292,14 @@ cd ~/.hermes/plugins/a2a
 cd ~/.hermes/plugins/a2a
 PYTHONPATH="$(dirname "$PWD")" python3 << 'EOF'
 import a2a
-from a2a.tools import a2a_tools
 
 # 测试插件加载
 config = a2a.get_config()
 print(f"✅ 配置加载成功 - Peers: {len(config.peers)}")
 
-# 测试 A2A 调用
-result = a2a_tools.call_a2a_agent_handler({
-    'peer_name': 'example-agent',
-    'task_query': 'ping'
-})
-print(f"✅ A2A 调用成功 - {result[:100]}")
+# 测试命令渲染和 server 状态查询，不会调用外部 peer
+print(a2a._a2a_slash_command("config").splitlines()[0])
+print(a2a._a2a_slash_command("server status").splitlines()[0])
 EOF
 ```
 
@@ -348,9 +344,10 @@ EOF
 
 ## 🔗 相关文档
 
-- **Wiki**: `concepts/a2a-plugin-architecture.md`
-- **Wiki**: `concepts/a2a-plugin-phase2-migration.md`
-- **Skill**: `mlops/a2a-plugin-dev`
+- **Server 配置**: `SERVER_CONFIG.md`
+- **快速参考**: `QUICK_REFERENCE.md`
+- **测试说明**: `TESTING.md`
+- **Skill**: `skills/a2a-agent-calling/SKILL.md`
 - **A2A 协议**: https://github.com/google/A2A
 - **A2A Python SDK**: https://pypi.org/project/a2a-sdk/
 
@@ -360,12 +357,12 @@ EOF
 
 ### Phase 3 (进行中)
 
-- [ ] Circuit Breaker (4h)
-- [ ] Health Check (2h)
-- [ ] Task Recovery (3h)
-- [ ] Routing 模块 (3h)
-- [ ] Observability 模块 (3h)
-- [ ] 完整测试套件 (5h)
+- [x] Circuit Breaker
+- [x] Health Check
+- [x] Task Recovery
+- [x] Observability / audit log
+- [ ] Routing 模块深化
+- [ ] Metrics 仪表盘
 
 ### Phase 4 (计划)
 

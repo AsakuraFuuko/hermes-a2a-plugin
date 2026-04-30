@@ -1,7 +1,7 @@
 # Peer 健康检查配置说明
 
-**版本**: v2.4.0
-**日期**: 2026-04-17
+**版本**: v2.3.0
+**日期**: 2026-04-30
 
 ---
 
@@ -149,7 +149,7 @@ export A2A_HEALTH_CHECK_INTERVAL=5
 # ... restart ...
 
 # 查看日志
-tail -f ~/.hermes/logs/a2a-server.log | grep "health check"
+tail -f ~/.hermes/logs/a2a_server.log | grep "health check"
 ```
 
 ---
@@ -186,7 +186,7 @@ tail -f ~/.hermes/logs/a2a-server.log | grep "health check"
 **检查**:
 ```bash
 # 查看日志
-grep "health check" ~/.hermes/logs/a2a-server.log
+grep "health check" ~/.hermes/logs/a2a_server.log
 
 # 检查配置
 echo $A2A_HEALTH_CHECK_ENABLED
@@ -308,9 +308,8 @@ groups:
 - **健康检查实现**: `resilience/health_check.py`
 - **Server 配置**: `SERVER_CONFIG.md`
 - **快速参考**: `QUICK_REFERENCE.md`
-- **Wiki**: `concepts/a2a-peer-health-check.md`
 
 ---
 
 **维护者**: A2A Plugin contributors
-**最后更新**: 2026-04-17
+**最后更新**: 2026-04-30

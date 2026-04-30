@@ -1,0 +1,1322 @@
+#!/usr/bin/env python3
+"""
+A2A Server — exposes Hermes Agent as an A2A v0.3.0 Server.
+
+Part of the A2A Plugin (~/.hermes/plugins/a2a/).
+
+This lets external A2A agents (for example, another A2A-compatible gateway)
+call Hermes as an A2A agent, enabling true bidirectional communication.
+
+Usage:
+    python server.py [--port 18802] [--token TOKEN]
+
+Or use plugin commands:
+    hermes a2a server start
+    hermes a2a server stop
+    hermes a2a server status
+
+The A2A Server URL will be: http://<host>:<port>/a2a/jsonrpc
+Agent Card at: http://<host>:<port>/.well-known/agent-card.json
+
+Authentication: Bearer token via Authorization header.
+Token configured via --token flag or HERMES_A2A_TOKEN env var.
+"""
+
+import argparse
+import asyncio
+import logging
+import os
+import queue
+import sys
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Optional
+
+from hermes_state import SessionDB
+from hermes_constants import get_hermes_home
+
+from core.config import load_config as load_a2a_config
+from core.runtime import resolve_runtime_settings, summarize_runtime_for_health
+from core.audit_middleware import A2AAuditMiddleware
+
+# Import resilience modules
+from resilience.health_check import (
+    create_health_checker,
+    create_health_checker_from_env,
+    PeerHealthChecker,
+)
+from resilience.task_recovery import (
+    create_recovery_manager,
+    create_recovery_manager_from_env,
+    TaskRecoveryManager,
+)
+from observability.audit_log import get_audit_logger, AuditLogger
+
+# -------------------------------------------------------------------------
+# Logging
+# -------------------------------------------------------------------------
+# Log level from environment (default: INFO)
+log_level_str = os.environ.get("A2A_SERVER_LOG_LEVEL", "INFO").upper()
+log_level = getattr(logging, log_level_str, logging.INFO)
+
+logging.basicConfig(
+    level=log_level,
+    format="%(asctime)s [%(levelname)s] a2a-server: %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger("a2a-server")
+logger.setLevel(log_level)
+
+
+# -------------------------------------------------------------------------
+# Simple metrics (in-memory counters)
+# -------------------------------------------------------------------------
+class Metrics:
+    """In-memory metrics for A2A server."""
+
+    def __init__(self):
+        self.total_requests = 0
+        self.successful_requests = 0
+        self.failed_requests = 0
+        self.total_tokens_streamed = 0
+        self.current_active_requests = 0
+        self.start_time = time.time()
+        self._lock = threading.Lock()
+
+    def inc_request(self, success: bool):
+        with self._lock:
+            self.total_requests += 1
+            self.current_active_requests = max(0, self.current_active_requests - 1)
+            if success:
+                self.successful_requests += 1
+            else:
+                self.failed_requests += 1
+
+    def add_tokens(self, count: int):
+        with self._lock:
+            self.total_tokens_streamed += count
+
+    def start_request(self):
+        with self._lock:
+            self.current_active_requests += 1
+
+    def get_stats(self) -> dict:
+        with self._lock:
+            uptime = time.time() - self.start_time
+            return {
+                "total_requests": self.total_requests,
+                "successful_requests": self.successful_requests,
+                "failed_requests": self.failed_requests,
+                "total_tokens_streamed": self.total_tokens_streamed,
+                "current_active_requests": self.current_active_requests,
+                "uptime_seconds": round(uptime, 2),
+                "requests_per_minute": round(
+                    self.total_requests / max(uptime, 60) * 60, 2
+                ),
+            }
+
+    def get_prometheus_metrics(self) -> str:
+        """Export metrics in Prometheus format."""
+        with self._lock:
+            uptime = time.time() - self.start_time
+            return f"""# HELP a2a_requests_total Total number of requests
+# TYPE a2a_requests_total counter
+a2a_requests_total{{status="success"}} {self.successful_requests}
+a2a_requests_total{{status="failed"}} {self.failed_requests}
+
+# HELP a2a_requests_active Current number of active requests
+# TYPE a2a_requests_active gauge
+a2a_requests_active {self.current_active_requests}
+
+# HELP a2a_tokens_streamed Total number of tokens streamed
+# TYPE a2a_tokens_streamed counter
+a2a_tokens_streamed {self.total_tokens_streamed}
+
+# HELP a2a_uptime_seconds Server uptime in seconds
+# TYPE a2a_uptime_seconds gauge
+a2a_uptime_seconds {round(uptime, 2)}
+
+# HELP a2a_requests_per_minute Average requests per minute
+# TYPE a2a_requests_per_minute gauge
+a2a_requests_per_minute {round(self.total_requests / max(uptime, 60) * 60, 2)}
+"""
+
+
+_metrics = Metrics()
+
+
+# -------------------------------------------------------------------------
+# Rate Limiter
+# -------------------------------------------------------------------------
+class RateLimiter:
+    """Simple in-memory rate limiter."""
+
+    def __init__(self, requests_per_minute: int = 60):
+        self._rpm = requests_per_minute
+        self._requests: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+        self._window = 60.0  # 1 minute window
+
+    def is_allowed(self, client_id: str) -> bool:
+        """Check if request is allowed for given client."""
+        now = time.time()
+        with self._lock:
+            # Clean old requests
+            if client_id in self._requests:
+                self._requests[client_id] = [
+                    t for t in self._requests[client_id] if now - t < self._window
+                ]
+            else:
+                self._requests[client_id] = []
+
+            # Check limit
+            if len(self._requests[client_id]) >= self._rpm:
+                return False
+
+            self._requests[client_id].append(now)
+            return True
+
+    def get_remaining(self, client_id: str) -> int:
+        """Get remaining requests for client."""
+        now = time.time()
+        with self._lock:
+            if client_id not in self._requests:
+                return self._rpm
+            recent = [t for t in self._requests[client_id] if now - t < self._window]
+            return max(0, self._rpm - len(recent))
+
+
+# Rate limiter instance (enabled via env var)
+_rate_limit_enabled = (
+    os.environ.get("A2A_SERVER_RATE_LIMIT_ENABLED", "false").lower() == "true"
+)
+_rate_limit_rpm = int(os.environ.get("A2A_SERVER_RATE_LIMIT_RPM", "60"))
+_rate_limiter = RateLimiter(_rate_limit_rpm) if _rate_limit_enabled else None
+
+if _rate_limiter:
+    logger.info("Rate limiting enabled: %d requests/minute", _rate_limit_rpm)
+
+
+# -------------------------------------------------------------------------
+# Circuit Breaker
+# -------------------------------------------------------------------------
+class CircuitBreaker:
+    """Circuit breaker for protecting against cascading failures."""
+
+    CLOSED = "closed"  # Normal operation
+    OPEN = "open"  # Failing fast
+    HALF_OPEN = "half_open"  # Testing recovery
+
+    def __init__(
+        self,
+        failure_threshold: int = 5,
+        recovery_timeout: float = 60.0,
+        half_open_max_calls: int = 3,
+    ):
+        self._failure_threshold = failure_threshold
+        self._recovery_timeout = recovery_timeout
+        self._half_open_max_calls = half_open_max_calls
+
+        self._state = self.CLOSED
+        self._failure_count = 0
+        self._last_failure_time = 0.0
+        self._half_open_calls = 0
+        self._lock = threading.Lock()
+
+    @property
+    def state(self) -> str:
+        with self._lock:
+            if self._state == self.OPEN:
+                # Check if recovery timeout has passed
+                if time.time() - self._last_failure_time >= self._recovery_timeout:
+                    self._state = self.HALF_OPEN
+                    self._half_open_calls = 0
+                    logger.info("Circuit breaker: OPEN → HALF_OPEN (testing recovery)")
+            return self._state
+
+    def can_execute(self) -> bool:
+        """Check if request can be executed."""
+        state = self.state  # This may transition OPEN → HALF_OPEN
+
+        with self._lock:
+            if state == self.CLOSED:
+                return True
+            elif state == self.OPEN:
+                return False
+            else:  # HALF_OPEN
+                if self._half_open_calls < self._half_open_max_calls:
+                    self._half_open_calls += 1
+                    return True
+                return False
+
+    def record_success(self):
+        """Record successful execution."""
+        with self._lock:
+            if self._state == self.HALF_OPEN:
+                self._state = self.CLOSED
+                self._failure_count = 0
+                self._half_open_calls = 0
+                logger.info("Circuit breaker: HALF_OPEN → CLOSED (recovered)")
+            elif self._state == self.CLOSED:
+                # Reset failure count on success
+                self._failure_count = 0
+
+    def record_failure(self):
+        """Record failed execution."""
+        with self._lock:
+            self._failure_count += 1
+            self._last_failure_time = time.time()
+
+            if self._state == self.HALF_OPEN:
+                self._state = self.OPEN
+                logger.warning("Circuit breaker: HALF_OPEN → OPEN (recovery failed)")
+            elif self._state == self.CLOSED:
+                if self._failure_count >= self._failure_threshold:
+                    self._state = self.OPEN
+                    logger.warning(
+                        "Circuit breaker: CLOSED → OPEN (failures=%d, threshold=%d)",
+                        self._failure_count,
+                        self._failure_threshold,
+                    )
+
+    def get_stats(self) -> dict:
+        """Get circuit breaker statistics."""
+        with self._lock:
+            return {
+                "state": self._state,
+                "failure_count": self._failure_count,
+                "failure_threshold": self._failure_threshold,
+                "last_failure_time": self._last_failure_time,
+            }
+
+
+# Circuit breaker instance (enabled via env var)
+_cb_enabled = (
+    os.environ.get("A2A_SERVER_CIRCUIT_BREAKER_ENABLED", "false").lower() == "true"
+)
+_cb_failure_threshold = int(
+    os.environ.get("A2A_SERVER_CIRCUIT_BREAKER_FAILURE_THRESHOLD", "5")
+)
+_cb_recovery_timeout = float(
+    os.environ.get("A2A_SERVER_CIRCUIT_BREAKER_RECOVERY_TIMEOUT", "60")
+)
+_circuit_breaker = (
+    CircuitBreaker(
+        failure_threshold=_cb_failure_threshold,
+        recovery_timeout=_cb_recovery_timeout,
+    )
+    if _cb_enabled
+    else None
+)
+
+if _circuit_breaker:
+    logger.info(
+        "Circuit breaker enabled: threshold=%d, recovery=%ds",
+        _cb_failure_threshold,
+        _cb_recovery_timeout,
+    )
+
+
+# -------------------------------------------------------------------------
+# Concurrent Request Limiter
+# -------------------------------------------------------------------------
+class ConcurrentLimiter:
+    """Limit concurrent requests to prevent overload."""
+
+    def __init__(self, max_concurrent: int = 10):
+        self._max_concurrent = max_concurrent
+        self._semaphore = asyncio.Semaphore(max_concurrent)
+        self._current_count = 0
+        self._lock = threading.Lock()
+
+    async def acquire(self):
+        """Acquire permission to execute."""
+        await self._semaphore.acquire()
+        with self._lock:
+            self._current_count += 1
+
+    def release(self):
+        """Release after execution."""
+        with self._lock:
+            self._current_count = max(0, self._current_count - 1)
+        self._semaphore.release()
+
+    def get_stats(self) -> dict:
+        """Get limiter statistics."""
+        with self._lock:
+            return {
+                "max_concurrent": self._max_concurrent,
+                "current_count": self._current_count,
+            }
+
+
+# Concurrent limiter instance (enabled via env var)
+_concurrent_enabled = (
+    os.environ.get("A2A_SERVER_CONCURRENT_LIMIT_ENABLED", "true").lower() == "true"
+)
+_concurrent_max = int(os.environ.get("A2A_SERVER_CONCURRENT_LIMIT_MAX", "10"))
+_concurrent_limiter = (
+    ConcurrentLimiter(_concurrent_max) if _concurrent_enabled else None
+)
+
+if _concurrent_limiter:
+    logger.info("Concurrent request limit enabled: max=%d", _concurrent_max)
+
+
+# -------------------------------------------------------------------------
+# Bootstrap Hermes environment
+# -------------------------------------------------------------------------
+def _bootstrap_hermes_env() -> None:
+    """Load .env and ensure Hermes modules are importable."""
+    hermes_home = Path.home() / ".hermes"
+    env_file = hermes_home / ".env"
+    if env_file.exists():
+        try:
+            from hermes_cli.env_loader import load_hermes_dotenv
+
+            load_hermes_dotenv(hermes_home=str(hermes_home))
+            logger.info("Loaded env from %s", env_file)
+        except Exception as e:
+            logger.warning("Could not load .env: %s", e)
+
+    # Add Hermes agent project root to sys.path (for run_agent, hermes_cli imports)
+    hermes_project = Path(__file__).resolve().parent.parent / "hermes-agent"
+    if hermes_project.exists():
+        hermes_project_str = str(hermes_project)
+        if hermes_project_str not in sys.path:
+            sys.path.insert(0, hermes_project_str)
+        logger.debug("Added Hermes project to sys.path: %s", hermes_project_str)
+
+    # Also add a2a plugin directory
+    plugin_root = str(Path(__file__).resolve().parent)
+    if plugin_root not in sys.path:
+        sys.path.insert(0, plugin_root)
+
+
+_bootstrap_hermes_env()
+
+# -------------------------------------------------------------------------
+# Session database (shared across all A2A requests)
+# -------------------------------------------------------------------------
+_session_db: Optional[SessionDB] = None
+
+
+def _get_session_db() -> SessionDB:
+    """Get or create the shared SessionDB instance."""
+    global _session_db
+    if _session_db is None:
+        db_path = get_hermes_home() / "state.db"
+        _session_db = SessionDB(db_path=db_path)
+    return _session_db
+
+
+# -------------------------------------------------------------------------
+# A2A Server implementation
+# -------------------------------------------------------------------------
+from a2a.server.agent_execution import AgentExecutor
+from a2a.server.agent_execution.context import RequestContext
+from a2a.server.events.event_queue import EventQueue
+from a2a.types import (
+    AgentCapabilities,
+    AgentCard,
+    AgentProvider,
+    AgentSkill,
+    Message,
+    Task,
+    TaskArtifactUpdateEvent,
+    TaskState,
+    TaskStatus,
+    TaskStatusUpdateEvent,
+    TextPart,
+)
+
+
+# -------------------------------------------------------------------------
+# Message content extraction (robust, handles multiple A2A formats)
+# -------------------------------------------------------------------------
+def _extract_message_content(message) -> str:
+    """
+    Extract text from an A2A Message object, handling multiple formats.
+
+    Supports:
+      - message.parts[].root.text  (canonical A2A: Part.root = TextPart)
+      - message.content (dict-like variant: {type: "text", text: "..."})
+      - message.root.text  (nested root object)
+      - Plain str fallback
+    """
+    if not message:
+        return ""
+
+    # Case 1: message is a plain string
+    if isinstance(message, str):
+        return message
+
+    # Case 2: message has .parts (canonical A2A: List[Part])
+    parts = getattr(message, "parts", None)
+    if parts:
+        texts = []
+        for p in parts:
+            # Part.root can be TextPart, FilePart, DataPart
+            root = getattr(p, "root", None)
+            if root is None:
+                continue
+            # TextPart with .text field
+            if isinstance(root, TextPart):
+                text = getattr(root, "text", "")
+                if text:
+                    texts.append(text)
+            # Generic access via attrs (handles exotic Part types)
+            elif hasattr(root, "text"):
+                text = getattr(root, "text", "")
+                if text:
+                    texts.append(text)
+            elif hasattr(root, "data") and isinstance(
+                getattr(root, "data", None), dict
+            ):
+                # DataPart → stringify
+                import json
+
+                try:
+                    texts.append(json.dumps(root.data))
+                except Exception:
+                    pass
+        if texts:
+            return "\n".join(texts)
+        return ""
+
+    # Case 3: message has .content (dict-like variant)
+    content = getattr(message, "content", None)
+    if content is not None:
+        # content can be a dict {"type": "text", "text": "..."}
+        if isinstance(content, dict):
+            text = content.get("text") or content.get("content") or ""
+            if text:
+                return text
+            # Could be {"type": "image", "source": ...}
+            return ""
+        if isinstance(content, str):
+            return content
+
+    # Case 4: message has .root (nested root object)
+    root = getattr(message, "root", None)
+    if root:
+        if isinstance(root, str):
+            return root
+        text = getattr(root, "text", "")
+        if text:
+            return text
+
+    # Case 5: message is a dict (e.g. raw JSON decoded)
+    if isinstance(message, dict):
+        # Try common keys
+        for key in ("text", "content", "message"):
+            val = message.get(key)
+            if isinstance(val, str) and val:
+                return val
+            if isinstance(val, dict):
+                text = val.get("text") or val.get("content") or ""
+                if text:
+                    return text
+        return ""
+
+    return ""
+
+
+# -------------------------------------------------------------------------
+# Hermes Agent factory — mirrors official PR #4952 pattern
+# -------------------------------------------------------------------------
+def _make_agent(
+    session_id: str,
+    stream_delta_callback: Optional[callable] = None,
+    tool_gen_callback: Optional[callable] = None,
+    session_db: SessionDB = None,
+) -> Any:
+    """
+    Create an AIAgent instance configured for A2A platform.
+
+    Mirrors the official PR #4952 _make_agent() pattern:
+    - Uses platform="a2a" to signal A2A context
+    - Enables hermes-acp toolset for ACP adapter tools
+    - quiet_mode=True to suppress CLI noise
+    - Resolves provider credentials from config/env
+    """
+    from run_agent import AIAgent
+    from hermes_cli.config import load_config
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+
+    main_config = load_config()
+    model_cfg = main_config.get("model", {})
+    a2a_config = load_a2a_config()
+    runtime_cfg = getattr(a2a_config, "runtime", None)
+
+    runtime_settings = resolve_runtime_settings(
+        main_model_cfg=model_cfg,
+        plugin_runtime_cfg=runtime_cfg,
+        resolver=resolve_runtime_provider,
+        model_override=os.environ.get("HERMES_A2A_MODEL", ""),
+    )
+
+    kwargs = {
+        "platform": "a2a",
+        "enabled_toolsets": ["hermes-acp"],
+        "quiet_mode": True,
+        "session_id": session_id,
+        "model": runtime_settings["model"],
+        "provider": runtime_settings["provider"],
+        "api_key": runtime_settings["api_key"],
+        "base_url": runtime_settings["base_url"],
+        "api_mode": runtime_settings["api_mode"],
+        "credential_pool": runtime_settings.get("credential_pool"),
+        "session_db": session_db,
+    }
+
+    if stream_delta_callback:
+        kwargs["stream_delta_callback"] = stream_delta_callback
+    if tool_gen_callback:
+        kwargs["tool_gen_callback"] = tool_gen_callback
+
+    return AIAgent(**kwargs)
+
+
+# -------------------------------------------------------------------------
+# Synchronous agent runner (runs in thread pool)
+# -------------------------------------------------------------------------
+def _run_sync(
+    session_id: str,
+    user_message: str,
+    conversation_history: list,
+    stream_delta_callback: Optional[callable] = None,
+    tool_gen_callback: Optional[callable] = None,
+    session_db: SessionDB = None,
+) -> tuple[str, list[dict], int]:
+    """
+    Run AIAgent.run_conversation() synchronously in a thread.
+
+    Returns (final_response_text, messages_history, api_call_count).
+    Mirrors official PR #4952 _run_sync() pattern.
+
+    Note: Session history is now loaded by execute() and passed in via
+    conversation_history to avoid duplicate DB queries.
+    """
+    agent = _make_agent(
+        session_id=session_id,
+        stream_delta_callback=stream_delta_callback,
+        tool_gen_callback=tool_gen_callback,
+        session_db=session_db,
+    )
+
+    result = agent.run_conversation(
+        user_message=user_message,
+        conversation_history=conversation_history,
+    )
+
+    final_response = result.get("final_response", "")
+    messages = result.get("messages", [])
+    api_calls = result.get("api_calls", 0)
+
+    return final_response, messages, api_calls
+
+
+# -------------------------------------------------------------------------
+# Hermes A2A Agent Executor
+# -------------------------------------------------------------------------
+class HermesA2AAgentExecutor(AgentExecutor):
+    """
+    A2A AgentExecutor that bridges A2A protocol → Hermes AIAgent.
+
+    Key improvements over ACP-session approach:
+    - Direct AIAgent.run_conversation() — no ACP session layer
+    - Streaming support via queue.Queue + TaskArtifactUpdateEvent
+    - Robust message extraction (multiple A2A format variants)
+    - 120s timeout (configurable via HERMES_A2A_TIMEOUT)
+    """
+
+    def __init__(self, timeout: int = 120):
+        self._executor = ThreadPoolExecutor(
+            max_workers=8, thread_name_prefix="a2a-hermes"
+        )
+        self._timeout = timeout
+        logger.info("HermesA2AAgentExecutor initialised (timeout=%ds)", timeout)
+
+    async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
+        """Handle an incoming A2A message — forward to Hermes AIAgent, stream response."""
+
+        # Check circuit breaker
+        if _circuit_breaker and not _circuit_breaker.can_execute():
+            logger.warning("Circuit breaker OPEN — rejecting request")
+            _metrics.inc_request(success=False)
+            task = Task(
+                id=context.task_id or uuid.uuid4().hex[:12],
+                contextId=context.context_id or uuid.uuid4().hex[:12],
+                status=TaskStatus(state=TaskState.failed),
+                artifacts=[],
+                history=[
+                    Message(
+                        messageId=uuid.uuid4().hex[:12],
+                        role="agent",
+                        parts=[
+                            TextPart(
+                                kind="text",
+                                text="Service temporarily unavailable (circuit breaker open)",
+                            )
+                        ],
+                    )
+                ],
+            )
+            await event_queue.enqueue_event(task)
+            return
+
+        # Acquire concurrent limit
+        if _concurrent_limiter:
+            await _concurrent_limiter.acquire()
+
+        try:
+            # Track request start
+            _metrics.start_request()
+            start_time = time.time()
+
+            # Robust message extraction
+            user_text = _extract_message_content(context.message)
+
+            if not user_text:
+                if _circuit_breaker:
+                    _circuit_breaker.record_success()
+                task = Task(
+                    id=context.task_id or uuid.uuid4().hex[:12],
+                    contextId=context.context_id or uuid.uuid4().hex[:12],
+                    status=TaskStatus(state=TaskState.completed),
+                )
+                await event_queue.enqueue_event(task)
+                return
+
+            # Use task_id as the A2A task ID (SDK validates this matches).
+            # Use context_id as the stable session key for multi-turn continuity
+            # Some peers reuse contextId across rounds but generate a new taskId per request.
+            incoming_task_id = context.task_id or uuid.uuid4().hex[:12]
+            session_id = context.context_id or incoming_task_id
+            task_context_id = context.context_id or uuid.uuid4().hex[:12]
+            logger.info(
+                "A2A → Hermes (task=%s, session=%s): %.80s",
+                incoming_task_id,
+                session_id,
+                user_text[:80],
+            )
+
+            # Send working status
+            await event_queue.enqueue_event(
+                TaskStatusUpdateEvent(
+                    taskId=incoming_task_id,
+                    contextId=task_context_id,
+                    status=TaskStatus(state=TaskState.working),
+                    final=False,
+                )
+            )
+
+            # Streaming: use queue.Queue + thread pool (official PR pattern)
+            delta_queue: queue.Queue = queue.Queue()
+            accumulated = ""
+
+            # Batch streaming: accumulate tokens before sending to reduce event frequency
+            batch_chars = ""
+            batch_start_time = time.time()
+            BATCH_INTERVAL = 0.5  # Send at least every 0.5 seconds
+            BATCH_MIN_CHARS = 50  # Or when we have 50+ characters
+
+            def on_delta(token: str) -> None:
+                """Called by AIAgent on each streaming token."""
+                if token:
+                    delta_queue.put(token)
+
+            # Run agent in thread pool
+            loop = asyncio.get_running_loop()
+
+            # Load session history for multi-turn context (done once here, passed to _run_sync)
+            sdb = _get_session_db()
+            session_history = []
+            try:
+                session_history = sdb.get_messages_as_conversation(session_id)
+            except Exception as e:
+                logger.debug("No prior session history for %s: %s", session_id, e)
+
+            agent_future = loop.run_in_executor(
+                self._executor,
+                lambda _sid=session_id, _txt=user_text, _hist=session_history, _db=sdb: (
+                    _run_sync(
+                        session_id=_sid,
+                        user_message=_txt,
+                        conversation_history=_hist,
+                        stream_delta_callback=on_delta,
+                        session_db=_db,
+                    )
+                ),
+            )
+
+            # Poll streaming tokens while agent runs — batch sends for efficiency
+            while not agent_future.done():
+                try:
+                    token = await loop.run_in_executor(
+                        None, lambda: delta_queue.get(timeout=0.05)
+                    )
+                    accumulated += token
+                    batch_chars += token
+
+                    # Check if we should send a batch
+                    elapsed = time.time() - batch_start_time
+                    should_send = (
+                        len(batch_chars) >= BATCH_MIN_CHARS or elapsed >= BATCH_INTERVAL
+                    )
+
+                    if should_send and batch_chars:
+                        await event_queue.enqueue_event(
+                            TaskArtifactUpdateEvent(
+                                taskId=incoming_task_id,
+                                contextId=task_context_id,
+                                artifact={
+                                    "artifactId": "response",
+                                    "parts": [{"type": "text", "text": accumulated}],
+                                },
+                                final=False,
+                            )
+                        )
+                        batch_chars = ""
+                        batch_start_time = time.time()
+
+                except queue.Empty:
+                    pass  # No token yet, keep polling
+
+            # Send any remaining batch
+            if batch_chars:
+                await event_queue.enqueue_event(
+                    TaskArtifactUpdateEvent(
+                        taskId=incoming_task_id,
+                        contextId=task_context_id,
+                        artifact={
+                            "artifactId": "response",
+                            "parts": [{"type": "text", "text": accumulated}],
+                        },
+                        final=False,
+                    )
+                )
+
+            # Agent finished — get final result
+            try:
+                final_response, messages, api_calls = await loop.run_in_executor(
+                    None, lambda: agent_future.result()
+                )
+            except Exception:
+                logger.exception("Error in A2A execute for session %s", session_id)
+                raise
+
+            # Use accumulated text if streaming produced output, otherwise use final response
+            final_text = accumulated if accumulated else final_response
+            # Handle None case (e.g., when API call fails)
+            if final_text is None:
+                final_text = ""
+
+            # Record metrics
+            _metrics.inc_request(success=True)
+            if final_text:  # Only count tokens if there's actual content
+                _metrics.add_tokens(len(final_text))
+
+            # Record circuit breaker success
+            if _circuit_breaker:
+                _circuit_breaker.record_success()
+
+            # Send completed status
+            msg = Message(
+                messageId=uuid.uuid4().hex[:12],
+                role="agent",
+                parts=[TextPart(kind="text", text=final_text)] if final_text else [],
+            )
+            task = Task(
+                id=incoming_task_id,
+                contextId=task_context_id,
+                status=TaskStatus(state=TaskState.completed),
+                artifacts=[],
+                history=[msg],
+            )
+            await event_queue.enqueue_event(task)
+
+            # Log completion with timing
+            elapsed = time.time() - start_time
+            logger.info(
+                "A2A → Hermes completed (task=%s, session=%s, api_calls=%d, chars=%d, time=%.2fs) [metrics: %d req, %d ok, %d fail]",
+                incoming_task_id,
+                session_id,
+                api_calls,
+                len(final_text),
+                elapsed,
+                _metrics.total_requests,
+                _metrics.successful_requests,
+                _metrics.failed_requests,
+            )
+
+        except Exception as e:
+            logger.exception("Error in A2A execute for session %s", session_id)
+
+            # Record metrics
+            _metrics.inc_request(success=False)
+
+            # Record circuit breaker failure
+            if _circuit_breaker:
+                _circuit_breaker.record_failure()
+
+            msg = Message(
+                messageId=uuid.uuid4().hex[:12],
+                role="agent",
+                parts=[TextPart(kind="text", text=f"Internal error: {e}")],
+            )
+            task = Task(
+                id=incoming_task_id,
+                contextId=task_context_id,
+                status=TaskStatus(state=TaskState.failed),
+                artifacts=[],
+                history=[msg],
+            )
+            await event_queue.enqueue_event(task)
+
+        finally:
+            # Release concurrent limit
+            if _concurrent_limiter:
+                _concurrent_limiter.release()
+
+    async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
+        """Cancel an in-progress Hermes session."""
+        task = Task(
+            id=context.task_id or uuid.uuid4().hex[:12],
+            contextId=context.context_id or uuid.uuid4().hex[:12],
+            status=TaskStatus(state=TaskState.canceled),
+        )
+        await event_queue.enqueue_event(task)
+        logger.info("Cancelled A2A task %s", context.task_id)
+
+
+# -------------------------------------------------------------------------
+# Agent Card builder
+# -------------------------------------------------------------------------
+def _build_agent_card(port: int, host: str) -> AgentCard:
+    """Build the Hermes A2A Agent Card with env var overrides."""
+    agent_name = os.environ.get("HERMES_A2A_AGENT_NAME", "Hermes")
+    agent_skills_env = os.environ.get("HERMES_A2A_AGENT_SKILLS", "")
+    # timeout = int(os.environ.get("HERMES_A2A_TIMEOUT", "120"))  # Unused
+
+    # Default skills
+    default_skills = [
+        AgentSkill(
+            id="general-assistant",
+            name="General Assistant",
+            description="General-purpose Q&A, research, writing, and analysis",
+            tags=[],
+        ),
+        AgentSkill(
+            id="coding",
+            name="Coding",
+            description="Code review, debugging, refactoring, and implementation",
+            tags=[],
+        ),
+        AgentSkill(
+            id="file-operations",
+            name="File Operations",
+            description="Read, write, search, and edit files on the filesystem",
+            tags=[],
+        ),
+        AgentSkill(
+            id="web-search",
+            name="Web Search",
+            description="Search the web and extract content from URLs",
+            tags=[],
+        ),
+        AgentSkill(
+            id="terminal",
+            name="Terminal",
+            description="Execute shell commands and manage processes",
+            tags=[],
+        ),
+    ]
+
+    # If env var specifies skill IDs, filter to those
+    if agent_skills_env:
+        skill_ids = [s.strip() for s in agent_skills_env.split(",") if s.strip()]
+        skills = [s for s in default_skills if s.id in skill_ids] or default_skills
+    else:
+        skills = default_skills
+
+    base_url = f"http://{host}:{port}"
+
+    return AgentCard(
+        name=agent_name,
+        description=(
+            "Hermes Agent — a general-purpose AI assistant powered by Claude. "
+            "Supports tools, file operations, web search, terminal commands, and more. "
+            "Connect via A2A for bidirectional agent-to-agent communication."
+        ),
+        url=f"{base_url}/a2a/jsonrpc",
+        version="1.0",
+        defaultInputModes=["text"],
+        defaultOutputModes=["text"],
+        provider=AgentProvider(
+            organization="hermes-agent",
+            url=base_url,
+        ),
+        skills=skills,
+        capabilities=AgentCapabilities(
+            streaming=True,
+            pushNotifications=False,
+        ),
+    )
+
+
+# -------------------------------------------------------------------------
+# Main entry point
+# -------------------------------------------------------------------------
+async def main(port: int, host: str, token: Optional[str]):
+    """Start the Hermes A2A Server."""
+    from a2a.server.request_handlers.default_request_handler import (
+        DefaultRequestHandler,
+    )
+    from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
+    from a2a.server.apps.jsonrpc.fastapi_app import A2AFastAPIApplication
+    import uvicorn
+    from fastapi import FastAPI, Request
+    from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+    from starlette.middleware.base import BaseHTTPMiddleware
+    import asyncio
+
+    a2a_config = load_a2a_config()
+    audit_logger: Optional[AuditLogger] = get_audit_logger(
+        config=a2a_config.observability.audit_log,
+        force_recreate=True,
+    )
+
+    # Initialize Peer Health Checker
+    health_checker: Optional[PeerHealthChecker] = create_health_checker(
+        a2a_config.resilience.health_check
+    )
+
+    # Register configured peers for health checking
+    if health_checker:
+        if a2a_config.peers:
+            for peer in a2a_config.peers:
+                health_checker.register_peer(peer.name, peer.url)
+                logger.info("Registered peer for health check: %s → %s", peer.name, peer.url)
+        else:
+            peer_url = os.environ.get("A2A_PEER_URL", "http://127.0.0.1:18800")
+            health_checker.register_peer("example-agent", peer_url)
+            logger.info("Registered peer for health check: example-agent → %s", peer_url)
+
+    # Initialize Task Recovery Manager
+    recovery_manager: Optional[TaskRecoveryManager] = create_recovery_manager(
+        a2a_config.resilience.task_recovery
+    )
+
+    # Bearer token security
+    bearer_scheme = HTTPBearer(auto_error=False)
+
+    # Request timing middleware
+    import time as time_module
+
+    class TimingMiddleware(BaseHTTPMiddleware):
+        """Log request duration for all /a2a/* routes."""
+
+        async def dispatch(self, request: Request, call_next):
+            if request.url.path.startswith("/a2a"):
+                start = time_module.perf_counter()
+                response = await call_next(request)
+                duration_ms = (time_module.perf_counter() - start) * 1000
+                logger.info(
+                    "A2A request: %s %s -> %d (%.1fms)",
+                    request.method,
+                    request.url.path,
+                    response.status_code,
+                    duration_ms,
+                )
+                return response
+            return await call_next(request)
+
+    class BearerAuthMiddleware(BaseHTTPMiddleware):
+        """Middleware that enforces Bearer token auth on A2A routes (excludes /health and /agent-card)."""
+
+        async def dispatch(self, request: Request, call_next):
+            from fastapi.responses import JSONResponse
+
+            # Skip auth for health check and agent card
+            if request.url.path in ("/health", "/.well-known/agent-card.json"):
+                return await call_next(request)
+            if token and request.url.path.startswith("/a2a"):
+                creds: HTTPAuthorizationCredentials | None = await bearer_scheme(
+                    request
+                )
+                if not creds or creds.credentials != token:
+                    return JSONResponse(
+                        status_code=401,
+                        content={"detail": "Invalid or missing Bearer token"},
+                    )
+            return await call_next(request)
+
+    timeout = int(os.environ.get("HERMES_A2A_TIMEOUT", "120"))
+    agent_card = _build_agent_card(port, host)
+    executor = HermesA2AAgentExecutor(timeout=timeout)
+    task_store = InMemoryTaskStore()
+
+    http_handler = DefaultRequestHandler(
+        agent_executor=executor,
+        task_store=task_store,
+    )
+
+    a2a_app = A2AFastAPIApplication(
+        agent_card=agent_card,
+        http_handler=http_handler,
+    )
+
+    fastapi_app: FastAPI = a2a_app.build(rpc_url="/a2a/jsonrpc")
+    fastapi_app.title = "Hermes A2A Server"
+    fastapi_app.description = "Hermes Agent as an A2A v0.3.0 Server"
+    fastapi_app.add_middleware(TimingMiddleware)
+    fastapi_app.add_middleware(BearerAuthMiddleware)
+    if audit_logger:
+        fastapi_app.add_middleware(A2AAuditMiddleware, audit_logger=audit_logger)
+
+    # Health check endpoint with enhanced metrics
+    @fastapi_app.get("/health")
+    async def health():
+        """Health check endpoint with detailed metrics."""
+        stats = _metrics.get_stats()
+
+        runtime_info = None
+        try:
+            from hermes_cli.config import load_config
+            from hermes_cli.runtime_provider import resolve_runtime_provider
+
+            main_config = load_config()
+            runtime_settings = resolve_runtime_settings(
+                main_model_cfg=main_config.get("model", {}),
+                plugin_runtime_cfg=getattr(a2a_config, "runtime", None),
+                resolver=resolve_runtime_provider,
+                model_override=os.environ.get("HERMES_A2A_MODEL", ""),
+            )
+            runtime_info = summarize_runtime_for_health(runtime_settings)
+        except Exception as e:
+            runtime_info = {
+                "error": str(e),
+                "config_source": "runtime-resolution-failed",
+                "credential_available": False,
+            }
+
+        response = {
+            "status": "ok",
+            "version": "2.3.0",
+            "uptime_seconds": stats["uptime_seconds"],
+            "requests_per_minute": stats["requests_per_minute"],
+            "runtime": runtime_info,
+            "metrics": {
+                "total_requests": stats["total_requests"],
+                "successful_requests": stats["successful_requests"],
+                "failed_requests": stats["failed_requests"],
+                "active_requests": stats["current_active_requests"],
+                "tokens_streamed": stats["total_tokens_streamed"],
+            },
+        }
+
+        # Add circuit breaker status if enabled
+        if _circuit_breaker:
+            response["circuit_breaker"] = _circuit_breaker.get_stats()
+
+        # Add concurrent limiter status if enabled
+        if _concurrent_limiter:
+            response["concurrent_limiter"] = _concurrent_limiter.get_stats()
+
+        # Add rate limiter status if enabled
+        if _rate_limiter:
+            response["rate_limiter"] = {
+                "enabled": True,
+                "requests_per_minute": _rate_limit_rpm,
+            }
+
+        # Add peer health check status if enabled
+        if health_checker:
+            response["peer_health"] = health_checker.get_summary()
+
+        if audit_logger:
+            response["audit_log"] = audit_logger.get_stats()
+
+        # Add task recovery status if enabled
+        if recovery_manager:
+            response["task_recovery"] = recovery_manager.get_stats()
+
+        return response
+
+    # Prometheus metrics endpoint
+    @fastapi_app.get("/metrics")
+    async def metrics():
+        """Export metrics in Prometheus format."""
+        from fastapi.responses import Response
+
+        return Response(
+            content=_metrics.get_prometheus_metrics(),
+            media_type="text/plain",
+        )
+
+    # Task recovery endpoint
+    @fastapi_app.get("/recovery")
+    async def recovery_status():
+        """Get task recovery status and incomplete tasks."""
+        if not recovery_manager:
+            return {"enabled": False}
+
+        stats = recovery_manager.get_stats()
+        incomplete = recovery_manager.get_incomplete_tasks()
+
+        return {
+            "enabled": True,
+            "stats": stats,
+            "incomplete_tasks": [cp.to_dict() for cp in incomplete],
+        }
+
+    # Rate limiting middleware
+    if _rate_limiter:
+
+        @fastapi_app.middleware("http")
+        async def rate_limit_middleware(request: Request, call_next):
+            from fastapi.responses import JSONResponse
+
+            # Skip rate limiting for health/metrics endpoints
+            if request.url.path in (
+                "/health",
+                "/metrics",
+                "/.well-known/agent-card.json",
+            ):
+                return await call_next(request)
+
+            # Get client ID (IP address)
+            client_id = request.client.host if request.client else "unknown"
+
+            # Check rate limit
+            if not _rate_limiter.is_allowed(client_id):
+                remaining = _rate_limiter.get_remaining(client_id)
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "detail": "Rate limit exceeded",
+                        "remaining": remaining,
+                        "retry_after": 60,
+                    },
+                    headers={"X-RateLimit-Remaining": str(remaining)},
+                )
+
+            response = await call_next(request)
+            remaining = _rate_limiter.get_remaining(client_id)
+            response.headers["X-RateLimit-Remaining"] = str(remaining)
+            return response
+
+    @fastapi_app.on_event("shutdown")
+    async def shutdown_event():
+        """Graceful shutdown: clean up HTTP client connections, health checker, and recovery manager."""
+        logger.info("Shutting down Hermes A2A Server...")
+
+        # Stop health checker
+        if health_checker:
+            logger.info("Stopping peer health checker...")
+            health_checker.stop()
+
+        # Stop recovery manager (saves all checkpoints)
+        if recovery_manager:
+            logger.info("Stopping task recovery manager...")
+            recovery_manager.stop()
+
+        try:
+            from tools.a2a_tools import _get_http_client
+
+            client = _get_http_client()
+            if not client.is_closed:
+                client.close()
+                logger.info("HTTP client closed")
+        except Exception as e:
+            logger.warning("Error closing HTTP client: %s", e)
+
+    logger.info("Starting Hermes A2A Server on %s:%d", host, port)
+    logger.info("A2A JSON-RPC endpoint: http://%s:%d/a2a/jsonrpc", host, port)
+    logger.info("Agent Card: http://%s:%d/.well-known/agent-card.json", host, port)
+    if token:
+        logger.info("A2A Bearer authentication ENABLED")
+    logger.info("Request timeout: %ds", timeout)
+
+    # Start peer health checker
+    if health_checker:
+        health_checker.start()
+        logger.info(
+            "Peer health checker started (checking %d peer(s))",
+            len(health_checker.get_all_statuses()),
+        )
+
+    # Start task recovery manager
+    if recovery_manager:
+        recovery_manager.start()
+        logger.info("Task recovery manager started")
+
+        # Auto-recover incomplete tasks
+        if recovery_manager.config.auto_recovery:
+            logger.info("Auto-recovery enabled, checking for incomplete tasks...")
+
+            # Run recovery in background (non-blocking)
+            async def recover_background():
+                async def recovery_callback(checkpoint):
+                    """Recovery callback - just log for now, can be extended to auto-retry"""
+                    logger.info(
+                        "Recovered task %s: %s (age=%.1fm, api_calls=%d)",
+                        checkpoint.task_id,
+                        checkpoint.user_message[:50],
+                        checkpoint.age_seconds / 60,
+                        checkpoint.api_calls,
+                    )
+                    return {"recovered": True, "message": checkpoint.user_message}
+
+                results = await recovery_manager.recover_tasks(recovery_callback)
+                logger.info("Task recovery complete: %d tasks processed", len(results))
+
+            # Schedule background recovery
+            asyncio.create_task(recover_background())
+
+    config = uvicorn.Config(
+        fastapi_app,
+        host=host,
+        port=port,
+        log_level="info",
+    )
+    server = uvicorn.Server(config)
+    server.trap_exit = True
+    await server.serve()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Hermes A2A Server")
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Port to listen on (default: from HERMES_A2A_PORT env or 18802)",
+    )
+    parser.add_argument(
+        "--host",
+        type=str,
+        default=None,
+        help="Host to bind (default: from HERMES_A2A_HOST env or 0.0.0.0)",
+    )
+    parser.add_argument(
+        "--token",
+        type=str,
+        default=None,
+        help="Bearer token for inbound A2A auth (default: HERMES_A2A_TOKEN env var)",
+    )
+    args = parser.parse_args()
+
+    port = args.port or int(os.environ.get("HERMES_A2A_PORT", "18802"))
+    host = args.host or os.environ.get("HERMES_A2A_HOST", "0.0.0.0")
+    token = args.token or os.environ.get("HERMES_A2A_TOKEN")
+
+    try:
+        asyncio.run(main(port, host, token))
+    except KeyboardInterrupt:
+        logger.info("Shutting down Hermes A2A Server")

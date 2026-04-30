@@ -1,0 +1,882 @@
+#!/usr/bin/env python3
+"""A2A Tools — Interoperability with External A2A Agents.
+
+Implements the official A2A v0.3.0 protocol via manual JSON-RPC over httpx,
+allowing Hermes to call external A2A agents.
+
+Usage:
+    call_a2a_agent(
+        agent_address="http://127.0.0.1:18800",
+        task_query="请帮我解释什么是 Python 装饰器",
+        token="your-bearer-token",
+    )
+
+References:
+    - A2A Python SDK: https://pypi.org/project/a2a-sdk/
+    - A2A Protocol: https://github.com/google/A2A
+"""
+
+import json
+import os
+import asyncio
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Optional
+
+import httpx
+
+from ..core.utils import get_logger
+
+# Module logger
+logger = get_logger("tools")
+
+# ---------------------------------------------------------------------------
+# Connection pool for A2A HTTP requests
+# ---------------------------------------------------------------------------
+_http_client: Optional[httpx.Client] = None
+
+
+def _get_http_client() -> httpx.Client:
+    """Get or create the shared HTTP client with connection pooling."""
+    global _http_client
+    if _http_client is None or _http_client.is_closed:
+        _http_client = httpx.Client(
+            timeout=180.0,  # 3 minutes for complex queries (analysis, etc.)
+            limits=httpx.Limits(max_keepalive_connections=4, max_connections=8),
+        )
+    return _http_client
+
+
+# Thread pool for running async A2A calls synchronously
+_executor: Optional[ThreadPoolExecutor] = None
+
+
+def _get_executor() -> ThreadPoolExecutor:
+    """Get or create the thread pool executor."""
+    global _executor
+    if _executor is None:
+        _executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="a2a-")
+    return _executor
+
+
+def _run_async(coro):
+    """Run an async coroutine using asyncio.run."""
+    return asyncio.run(coro)
+
+
+# ---------------------------------------------------------------------------
+# Error classes
+# ---------------------------------------------------------------------------
+
+
+class A2AError(Exception):
+    """Base exception for A2A errors."""
+
+    pass
+
+
+class A2ANetworkError(A2AError):
+    """Network-level errors (connection refused, timeout, etc.)."""
+
+    pass
+
+
+class A2AAuthError(A2AError):
+    """Authentication errors (401, 403)."""
+
+    pass
+
+
+class A2AAgentError(A2AError):
+    """Remote agent errors (5xx, parsing errors)."""
+
+    pass
+
+
+# ---------------------------------------------------------------------------
+# A2A Call Implementation
+# ---------------------------------------------------------------------------
+
+
+async def _a2a_call(
+    peer_url: str, message: str, token: str, session_id: str = None
+) -> str:
+    """Call an external A2A agent via JSON-RPC.
+
+    Args:
+        peer_url: A2A server URL (e.g. "http://127.0.0.1:18800")
+        message: User message to send
+        token: Bearer token for authentication
+        session_id: Optional session ID to maintain context
+
+    Returns:
+        Response text from the remote agent
+
+    Raises:
+        A2ANetworkError: Connection/refused, timeout, DNS failure
+        A2AAuthError: 401/403 authentication failed
+        A2AAgentError: Remote agent error (5xx, invalid response)
+    """
+    endpoint = f"{peer_url.rstrip('/')}/a2a/jsonrpc"
+
+    # Build JSON-RPC 2.0 request (A2A v0.3.0 format)
+    import uuid
+
+    request_id = f"hermes-{uuid.uuid4().hex[:8]}"
+
+    payload = {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": "message/send",
+        "params": {
+            "message": {
+                "messageId": f"msg-{uuid.uuid4().hex[:8]}",
+                "role": "user",
+                "parts": [{"kind": "text", "text": message}],
+            }
+        },
+    }
+
+    # Add contextId if provided (A2A v0.3.0: contextId groups related Tasks/Messages)
+    # Note: A2A uses 'contextId' not 'sessionId'
+    if session_id:
+        payload["params"]["message"]["contextId"] = session_id
+        logger.debug("A2A call with contextId: %s", session_id)
+
+    headers = {
+        "Content-Type": "application/json",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    # Retry with exponential backoff (max 3 attempts)
+    max_attempts = 3
+    base_delay = 0.5
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            client = _get_http_client()
+            response = client.post(endpoint, json=payload, headers=headers)
+
+            if response.status_code == 401 or response.status_code == 403:
+                raise A2AAuthError(f"Authentication failed: {response.status_code}")
+
+            if response.status_code >= 500:
+                raise A2AAgentError(
+                    f"Remote agent error: {response.status_code} - {response.text[:200]}"
+                )
+
+            if response.status_code != 200:
+                raise A2ANetworkError(f"Unexpected status: {response.status_code}")
+
+            # Parse response
+            result = response.json()
+
+            # A2A v0.3.0 response format:
+            # {"jsonrpc":"2.0","id":"...","result":{"kind":"task","status":{"state":"completed","message":{"parts":[...]}}}}
+            result_data = result.get("result", {})
+            status_data = result_data.get("status", {})
+            message_data = status_data.get("message", {})
+            parts = message_data.get("parts", [])
+
+            # Extract text from parts
+            texts = []
+            for part in parts:
+                if isinstance(part, dict):
+                    # Handle both {"kind":"text","text":"..."} and {"type":"text","text":"..."}
+                    text = part.get("text")
+                    if text is None:
+                        text = part.get("content", "")
+                    if text:
+                        texts.append(text)
+                elif hasattr(part, "text"):
+                    texts.append(part.text)
+
+            if texts:
+                return "\n".join(texts)
+
+            # Fallback 1: check history (Hermes A2A Server format)
+            history = result_data.get("history", [])
+            for msg in history:
+                if isinstance(msg, dict):
+                    for part in msg.get("parts", []):
+                        if isinstance(part, dict) and part.get("kind") == "text":
+                            t = part.get("text", "")
+                            if t:
+                                texts.append(t)
+                        elif hasattr(part, "text"):
+                            texts.append(part.text)
+            if texts:
+                return "\n".join(texts)
+
+            # Fallback 2: check artifacts
+            artifacts = result_data.get("artifacts", [])
+            for artifact in artifacts:
+                for part in artifact.get("parts", []):
+                    if isinstance(part, dict) and part.get("kind") == "text":
+                        t = part.get("text", "")
+                        if t:
+                            texts.append(t)
+                    elif hasattr(part, "text"):
+                        texts.append(part.text)
+            if texts:
+                return "\n".join(texts)
+
+            # Fallback: check for direct text in result
+            if "text" in result_data:
+                return result_data["text"]
+            if "content" in result_data:
+                return result_data["content"]
+
+            logger.warning("Empty response from A2A agent: %s", result)
+            return "(No response from remote agent)"
+
+        except httpx.ConnectError as e:
+            if attempt == max_attempts:
+                raise A2ANetworkError(f"Connection failed: {e}")
+            logger.warning(
+                "A2A connection failed (attempt %d/%d): %s", attempt, max_attempts, e
+            )
+            time.sleep(base_delay * (2 ** (attempt - 1)))
+
+        except httpx.TimeoutException as e:
+            if attempt == max_attempts:
+                raise A2ANetworkError(f"Timeout: {e}")
+            logger.warning("A2A timeout (attempt %d/%d): %s", attempt, max_attempts, e)
+            time.sleep(base_delay * (2 ** (attempt - 1)))
+
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code in (401, 403):
+                raise A2AAuthError(f"Auth failed: {e.response.status_code}")
+            if e.response.status_code >= 500:
+                raise A2AAgentError(f"Remote error: {e.response.status_code}")
+            raise A2ANetworkError(f"HTTP error: {e.response.status_code}")
+
+        except json.JSONDecodeError as e:
+            raise A2AAgentError(f"Invalid JSON response: {e}")
+
+    raise A2ANetworkError("All retry attempts failed")
+
+
+def _call_a2a_agent_sync(
+    peer_url: str, message: str, token: str, session_id: str = None
+) -> str:
+    """Synchronous wrapper for _a2a_call."""
+    try:
+        return _run_async(_a2a_call(peer_url, message, token, session_id))
+    except A2AError:
+        raise
+    except Exception as e:
+        raise A2ANetworkError(f"Unexpected error: {e}")
+
+
+# ---------------------------------------------------------------------------
+# Tool Schema
+# ---------------------------------------------------------------------------
+
+call_a2a_agent_schema = {
+    "name": "call_a2a_agent",
+    "description": (
+        "Call an external A2A-compatible agent for assistance. "
+        "Use this when you need another agent's specialty, want to delegate a task, "
+        "or need cross-agent collaboration. Returns the remote agent's response text. "
+        "Can use peer_name to look up URL and token from configuration. "
+        "Use session_id to maintain conversation context across multiple calls."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "peer_name": {
+                "type": "string",
+                "description": "Peer name from configuration (e.g. 'hermes', 'example-agent'). If provided, agent_address and token are optional.",
+                "default": "",
+            },
+            "agent_address": {
+                "type": "string",
+                "description": "A2A server URL (e.g. 'http://127.0.0.1:18800'). Required if peer_name not provided.",
+            },
+            "task_query": {
+                "type": "string",
+                "description": "The task or question to send to the remote agent",
+            },
+            "token": {
+                "type": "string",
+                "description": "Bearer token for authentication (optional if agent doesn't require auth or peer config has token_env)",
+                "default": "",
+            },
+            "session_id": {
+                "type": "string",
+                "description": "Session ID to maintain conversation context. If provided, the remote agent will remember previous messages in this session. If None, a new session is created.",
+                "default": None,
+            },
+        },
+        "required": ["task_query"],
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# Tool Handler
+# ---------------------------------------------------------------------------
+
+
+def call_a2a_agent_handler(args: dict, **kwargs) -> str:
+    """Handler for call_a2a_agent tool.
+
+    Args:
+        args: Dict with keys: peer_name, agent_address, task_query, token, session_id
+
+    Returns:
+        JSON string with response or error
+    """
+    from ..storage.peers import get_peer_by_name, get_peer_token
+    from ..resilience import get_circuit_breaker_manager
+
+    peer_name = args.get("peer_name", "").strip()
+    agent_address = args.get("agent_address", "").strip()
+    task_query = args.get("task_query", "").strip()
+    token = args.get("token", "")
+    session_id = args.get("session_id")
+
+    # Resolve peer configuration if peer_name provided
+    if peer_name:
+        try:
+            peer = get_peer_by_name(peer_name)
+            if not peer:
+                return json.dumps(
+                    {
+                        "error": f"Peer '{peer_name}' not found in configuration",
+                        "success": False,
+                    }
+                )
+            agent_address = peer.get("url", "")
+            if not token:
+                token = get_peer_token(peer)
+            logger.info("A2A call → peer '%s' (%s)", peer_name, agent_address)
+        except Exception as e:
+            logger.exception("Failed to resolve peer config")
+            return json.dumps(
+                {
+                    "error": f"Failed to resolve peer config: {e}",
+                    "success": False,
+                }
+            )
+
+    # Validate inputs
+    if not agent_address:
+        return json.dumps({"error": "agent_address is required (or provide peer_name)"})
+    if not task_query:
+        return json.dumps({"error": "task_query is required"})
+
+    # Get default token from env if not provided
+    if not token:
+        token = os.environ.get("A2A_DEFAULT_TOKEN", "")
+
+    # Check circuit breaker before making the call
+    cb_manager = get_circuit_breaker_manager()
+    if cb_manager and not cb_manager.is_available(peer_name or agent_address):
+        logger.warning(
+            "A2A call blocked by circuit breaker: %s", peer_name or agent_address
+        )
+        return json.dumps(
+            {
+                "error": f"Circuit breaker open for peer '{peer_name or agent_address}'",
+                "success": False,
+                "circuit_breaker": True,
+            }
+        )
+
+    logger.info("A2A call → %s: %.80s", agent_address, task_query[:80])
+
+    try:
+        response = _call_a2a_agent_sync(agent_address, task_query, token, session_id)
+
+        # Record success
+        if cb_manager:
+            cb_manager.record_success(peer_name or agent_address)
+
+        return json.dumps(
+            {
+                "success": True,
+                "agent_address": agent_address,
+                "peer_name": peer_name or None,
+                "session_id": session_id,  # Return session_id for next call
+                "response": response,
+            }
+        )
+    except A2AAuthError as e:
+        logger.warning("A2A auth failed: %s", e)
+        if cb_manager:
+            cb_manager.record_failure(peer_name or agent_address)
+        return json.dumps({"error": f"Authentication failed: {e}", "success": False})
+    except A2AAgentError as e:
+        logger.warning("A2A agent error: %s", e)
+        if cb_manager:
+            cb_manager.record_failure(peer_name or agent_address)
+        return json.dumps({"error": f"Remote agent error: {e}", "success": False})
+    except A2ANetworkError as e:
+        logger.warning("A2A network error: %s", e)
+        if cb_manager:
+            cb_manager.record_failure(peer_name or agent_address)
+        return json.dumps({"error": f"Network error: {e}", "success": False})
+    except Exception as e:
+        logger.exception("A2A unexpected error")
+        if cb_manager:
+            cb_manager.record_failure(peer_name or agent_address)
+        return json.dumps({"error": f"Unexpected error: {e}", "success": False})
+
+
+# ---------------------------------------------------------------------------
+# Agent Card Discovery (Phase 2+)
+# ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Get Task Status (Phase 2)
+# ---------------------------------------------------------------------------
+
+async def _get_task_status(peer_url: str, task_id: str, token: str) -> dict:
+    """Get the status of a specific task.
+
+    Args:
+        peer_url: A2A server URL (e.g. "http://127.0.0.1:18800")
+        task_id: Task ID to query
+        token: Bearer token for authentication
+
+    Returns:
+        Task status dict
+
+    Raises:
+        A2ANetworkError: Connection failed
+        A2AAuthError: Authentication failed
+        A2AAgentError: Task not found or agent error
+    """
+    endpoint = f"{peer_url.rstrip('/')}/a2a/jsonrpc"
+
+    # Build JSON-RPC 2.0 request
+    import uuid
+    request_id = f"hermes-{uuid.uuid4().hex[:8]}"
+
+    payload = {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": "tasks/get",
+        "params": {
+            "id": task_id,
+        },
+    }
+
+    headers = {
+        "Content-Type": "application/json",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    try:
+        client = _get_http_client()
+        response = client.post(endpoint, json=payload, headers=headers)
+
+        if response.status_code == 401 or response.status_code == 403:
+            raise A2AAuthError(f"Authentication failed: {response.status_code}")
+
+        if response.status_code >= 500:
+            raise A2AAgentError(f"Remote agent error: {response.status_code}")
+
+        if response.status_code != 200:
+            raise A2ANetworkError(f"Unexpected status: {response.status_code}")
+
+        result = response.json()
+
+        # Extract task from response
+        if "result" in result:
+            return result.get("result", {})
+        else:
+            raise A2AAgentError(f"Invalid response: {result}")
+
+    except httpx.ConnectError as e:
+        raise A2ANetworkError(f"Connection failed: {e}")
+    except httpx.TimeoutException as e:
+        raise A2ANetworkError(f"Timeout: {e}")
+
+
+def _get_task_status_sync(peer_url: str, task_id: str, token: str) -> dict:
+    """Synchronous wrapper for _get_task_status."""
+    try:
+        return _run_async(_get_task_status(peer_url, task_id, token))
+    except A2AError:
+        raise
+    except Exception as e:
+        raise A2ANetworkError(f"Unexpected error: {e}")
+
+
+get_task_status_schema = {
+    "name": "get_task_status",
+    "description": (
+        "Get the status of a specific task from an A2A agent. "
+        "Use this to check the progress or result of a previously initiated task. "
+        "Requires a task_id from a previous call_a2a_agent response."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "peer_name": {
+                "type": "string",
+                "description": "Peer name from configuration (e.g. 'example-agent'). If provided, agent_address and token are optional.",
+                "default": "",
+            },
+            "agent_address": {
+                "type": "string",
+                "description": "A2A server URL (e.g. 'http://127.0.0.1:18800'). Required if peer_name not provided.",
+            },
+            "task_id": {
+                "type": "string",
+                "description": "Task ID to query (from previous call_a2a_agent response)",
+            },
+            "token": {
+                "type": "string",
+                "description": "Bearer token for authentication (optional)",
+                "default": "",
+            },
+        },
+        "required": ["task_id"],
+    },
+}
+
+
+def get_task_status_handler(args: dict, **kwargs) -> str:
+    """Handler for get_task_status tool.
+
+    Args:
+        args: Dict with keys: peer_name, agent_address, task_id, token
+
+    Returns:
+        JSON string with task status or error
+    """
+    from ..storage.peers import get_peer_by_name, get_peer_token
+
+    peer_name = args.get("peer_name", "").strip()
+    agent_address = args.get("agent_address", "").strip()
+    task_id = args.get("task_id", "").strip()
+    token = args.get("token", "")
+
+    # Resolve peer configuration if peer_name provided
+    if peer_name:
+        try:
+            peer = get_peer_by_name(peer_name)
+            if not peer:
+                return json.dumps({
+                    "error": f"Peer '{peer_name}' not found in configuration",
+                    "success": False,
+                })
+            agent_address = peer.get("url", "")
+            if not token:
+                token = get_peer_token(peer)
+            logger.info("Get task status → peer '%s' (%s)", peer_name, task_id)
+        except Exception as e:
+            logger.exception("Failed to resolve peer config")
+            return json.dumps({
+                "error": f"Failed to resolve peer config: {e}",
+                "success": False,
+            })
+
+    # Validate inputs
+    if not agent_address:
+        return json.dumps({"error": "agent_address is required (or provide peer_name)"})
+    if not task_id:
+        return json.dumps({"error": "task_id is required"})
+
+    # Get default token from env if not provided
+    if not token:
+        token = os.environ.get("A2A_DEFAULT_TOKEN", "")
+
+    logger.info("Get task status → %s: %s", agent_address, task_id)
+
+    try:
+        task_status = _get_task_status_sync(agent_address, task_id, token)
+        return json.dumps({
+            "success": True,
+            "agent_address": agent_address,
+            "task_id": task_id,
+            "status": task_status,
+        })
+    except A2AAuthError as e:
+        logger.warning("A2A auth failed: %s", e)
+        return json.dumps({"error": f"Authentication failed: {e}", "success": False})
+    except A2AAgentError as e:
+        logger.warning("A2A agent error: %s", e)
+        return json.dumps({"error": f"Remote agent error: {e}", "success": False})
+    except A2ANetworkError as e:
+        logger.warning("A2A network error: %s", e)
+        return json.dumps({"error": f"Network error: {e}", "success": False})
+    except Exception as e:
+        logger.exception("A2A unexpected error")
+        return json.dumps({"error": f"Unexpected error: {e}", "success": False})
+
+
+# ---------------------------------------------------------------------------
+# Agent Card Discovery (continued)
+# ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# List Tasks (Phase 2)
+# ---------------------------------------------------------------------------
+
+async def _list_tasks(peer_url: str, token: str, context_id: str = None) -> dict:
+    """List all tasks (optionally filtered by contextId).
+
+    Args:
+        peer_url: A2A server URL
+        token: Bearer token
+        context_id: Optional context ID to filter tasks
+
+    Returns:
+        List of task summaries
+
+    Raises:
+        A2ANetworkError: Connection failed
+        A2AAuthError: Authentication failed
+        A2AAgentError: Agent error
+    """
+    endpoint = f"{peer_url.rstrip('/')}/a2a/jsonrpc"
+
+    import uuid
+    request_id = f"hermes-{uuid.uuid4().hex[:8]}"
+
+    payload = {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": "tasks/list",
+        "params": {},
+    }
+
+    # Add contextId filter if provided
+    if context_id:
+        payload["params"]["contextId"] = context_id
+
+    headers = {
+        "Content-Type": "application/json",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    try:
+        client = _get_http_client()
+        response = client.post(endpoint, json=payload, headers=headers)
+
+        if response.status_code == 401 or response.status_code == 403:
+            raise A2AAuthError(f"Authentication failed: {response.status_code}")
+
+        if response.status_code >= 500:
+            raise A2AAgentError(f"Remote agent error: {response.status_code}")
+
+        if response.status_code != 200:
+            raise A2ANetworkError(f"Unexpected status: {response.status_code}")
+
+        result = response.json()
+
+        # Extract tasks from response
+        if "result" in result:
+            return result.get("result", {})
+        else:
+            raise A2AAgentError(f"Invalid response: {result}")
+
+    except httpx.ConnectError as e:
+        raise A2ANetworkError(f"Connection failed: {e}")
+    except httpx.TimeoutException as e:
+        raise A2ANetworkError(f"Timeout: {e}")
+
+
+def _list_tasks_sync(peer_url: str, token: str, context_id: str = None) -> dict:
+    """Synchronous wrapper for _list_tasks."""
+    try:
+        return _run_async(_list_tasks(peer_url, token, context_id))
+    except A2AError:
+        raise
+    except Exception as e:
+        raise A2ANetworkError(f"Unexpected error: {e}")
+
+
+list_tasks_schema = {
+    "name": "list_tasks",
+    "description": (
+        "List all tasks from an A2A agent (optionally filtered by contextId). "
+        "Use this to see all active or completed tasks. "
+        "Useful for monitoring long-running tasks or finding a specific task ID."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "peer_name": {
+                "type": "string",
+                "description": "Peer name from configuration",
+                "default": "",
+            },
+            "agent_address": {
+                "type": "string",
+                "description": "A2A server URL",
+            },
+            "token": {
+                "type": "string",
+                "description": "Bearer token for authentication",
+                "default": "",
+            },
+            "context_id": {
+                "type": "string",
+                "description": "Filter tasks by context ID (optional)",
+                "default": "",
+            },
+        },
+        "required": [],
+    },
+}
+
+
+def list_tasks_handler(args: dict, **kwargs) -> str:
+    """Handler for list_tasks tool."""
+    from ..storage.peers import get_peer_by_name, get_peer_token
+
+    peer_name = args.get("peer_name", "").strip()
+    agent_address = args.get("agent_address", "").strip()
+    token = args.get("token", "")
+    context_id = args.get("context_id", "").strip()
+
+    # Resolve peer configuration
+    if peer_name:
+        try:
+            peer = get_peer_by_name(peer_name)
+            if not peer:
+                return json.dumps({
+                    "error": f"Peer '{peer_name}' not found",
+                    "success": False,
+                })
+            agent_address = peer.get("url", "")
+            if not token:
+                token = get_peer_token(peer)
+        except Exception as e:
+            return json.dumps({
+                "error": f"Failed to resolve peer: {e}",
+                "success": False,
+            })
+
+    if not agent_address:
+        return json.dumps({"error": "agent_address or peer_name is required"})
+
+    if not token:
+        token = os.environ.get("A2A_DEFAULT_TOKEN", "")
+
+    logger.info("List tasks → %s (context: %s)", agent_address, context_id or "all")
+
+    try:
+        tasks = _list_tasks_sync(agent_address, token, context_id if context_id else None)
+        return json.dumps({
+            "success": True,
+            "agent_address": agent_address,
+            "tasks": tasks,
+        })
+    except A2AAuthError as e:
+        return json.dumps({"error": f"Auth failed: {e}", "success": False})
+    except A2AAgentError as e:
+        return json.dumps({"error": f"Agent error: {e}", "success": False})
+    except A2ANetworkError as e:
+        return json.dumps({"error": f"Network error: {e}", "success": False})
+
+
+async def _discover_agent_card(peer_url: str) -> dict:
+    """Fetch and parse Agent Card from an A2A peer.
+
+    Args:
+        peer_url: A2A server URL (e.g. "http://127.0.0.1:18800")
+
+    Returns:
+        Parsed Agent Card JSON
+
+    Raises:
+        A2ANetworkError: Connection failed or card not found
+    """
+    card_url = f"{peer_url.rstrip('/')}/.well-known/agent-card.json"
+
+    try:
+        client = _get_http_client()
+        response = client.get(card_url, timeout=10.0)
+
+        if response.status_code != 200:
+            raise A2ANetworkError(f"Agent Card not found: {response.status_code}")
+
+        return response.json()
+
+    except httpx.ConnectError as e:
+        raise A2ANetworkError(f"Connection failed: {e}")
+    except httpx.TimeoutException as e:
+        raise A2ANetworkError(f"Timeout fetching Agent Card: {e}")
+    except json.JSONDecodeError as e:
+        raise A2AAgentError(f"Invalid Agent Card JSON: {e}")
+
+
+def _discover_agent_card_sync(peer_url: str) -> dict:
+    """Synchronous wrapper for _discover_agent_card."""
+    try:
+        return _run_async(_discover_agent_card(peer_url))
+    except A2AError:
+        raise
+    except Exception as e:
+        raise A2ANetworkError(f"Unexpected error: {e}")
+
+
+discover_agent_card_schema = {
+    "name": "discover_agent_card",
+    "description": (
+        "Discover an A2A agent's capabilities by fetching its Agent Card. "
+        "Use this before calling a new A2A peer to understand what it can do. "
+        "Returns the agent's name, description, capabilities, and skills."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "agent_address": {
+                "type": "string",
+                "description": "A2A server URL (e.g. 'http://127.0.0.1:18800')",
+            },
+        },
+        "required": ["agent_address"],
+    },
+}
+
+
+def discover_agent_card_handler(args: dict, **kwargs) -> str:
+    """Handler for discover_agent_card tool.
+
+    Args:
+        args: Dict with key: agent_address
+
+    Returns:
+        JSON string with Agent Card data or error
+    """
+    agent_address = args.get("agent_address", "").strip()
+
+    if not agent_address:
+        return json.dumps({"error": "agent_address is required"})
+
+    logger.info("A2A discovery → %s", agent_address)
+
+    try:
+        card = _discover_agent_card_sync(agent_address)
+        return json.dumps(
+            {
+                "success": True,
+                "agent_address": agent_address,
+                "card": card,
+            }
+        )
+    except A2AAuthError as e:
+        logger.warning("A2A discovery auth failed: %s", e)
+        return json.dumps({"error": f"Authentication failed: {e}", "success": False})
+    except A2AAgentError as e:
+        logger.warning("A2A discovery agent error: %s", e)
+        return json.dumps({"error": f"Remote agent error: {e}", "success": False})
+    except A2ANetworkError as e:
+        logger.warning("A2A discovery network error: %s", e)
+        return json.dumps({"error": f"Network error: {e}", "success": False})
+    except Exception as e:
+        logger.exception("A2A discovery unexpected error")
+        return json.dumps({"error": f"Unexpected error: {e}", "success": False})

@@ -20,6 +20,7 @@ import json
 import os
 import asyncio
 import time
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
@@ -270,6 +271,91 @@ def _call_a2a_agent_sync(
         raise A2ANetworkError(f"Unexpected error: {e}")
 
 
+def _default_context_id(peer_key: str, parent_session_id: str) -> str:
+    """Create a stable A2A contextId for one parent Hermes session + peer."""
+    source = f"{parent_session_id.strip()}|{peer_key.strip()}"
+    digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:16]
+    return f"hermes-a2a-{digest}"
+
+
+def _local_transcript_session_id(context_id: str) -> str:
+    """Return the local Hermes session id used for an outbound A2A mirror."""
+    return f"a2a-outbound:{context_id}"
+
+
+def _mirror_a2a_transcript(
+    *,
+    context_id: str,
+    parent_session_id: str,
+    peer_key: str,
+    user_message: str,
+    agent_response: str,
+) -> dict:
+    """Mirror an outbound A2A exchange into Hermes SessionDB.
+
+    The remote A2A agent owns the canonical execution. This local child
+    session gives the parent Hermes conversation a searchable transcript
+    reference without making A2A success depend on SQLite availability.
+    """
+    if not context_id or not parent_session_id:
+        return {
+            "persisted": False,
+            "session_id": None,
+            "message_count": 0,
+            "visible_in_default_session_list": False,
+            "note": "No local mirror was written because parent_session_id or context_id was missing.",
+        }
+
+    local_session_id = _local_transcript_session_id(context_id)
+    try:
+        from hermes_state import SessionDB
+
+        db = SessionDB()
+        db.ensure_session(
+            local_session_id,
+            source="a2a-outbound",
+            parent_session_id=parent_session_id,
+        )
+        db.append_message(
+            local_session_id,
+            role="user",
+            content=user_message,
+            tool_name=f"a2a:{peer_key}",
+        )
+        db.append_message(
+            local_session_id,
+            role="assistant",
+            content=agent_response,
+            tool_name=f"a2a:{peer_key}",
+        )
+        session = db.get_session(local_session_id) or {}
+        return {
+            "persisted": True,
+            "session_id": local_session_id,
+            "message_count": session.get("message_count"),
+            "parent_session_id": parent_session_id,
+            "source": "a2a-outbound",
+            "visible_in_default_session_list": False,
+            "lookup_hint": (
+                "This is a child session, so default `hermes sessions list` hides it. "
+                "Use SessionDB/get_session, session_search, or include_children=True to inspect it."
+            ),
+            "latest_exchange": {
+                "user": user_message,
+                "assistant": agent_response,
+            },
+        }
+    except Exception as e:
+        logger.warning("Failed to mirror A2A transcript locally: %s", e)
+        return {
+            "persisted": False,
+            "session_id": local_session_id,
+            "message_count": None,
+            "visible_in_default_session_list": False,
+            "error": str(e),
+        }
+
+
 # ---------------------------------------------------------------------------
 # Tool Schema
 # ---------------------------------------------------------------------------
@@ -337,6 +423,7 @@ def call_a2a_agent_handler(args: dict, **kwargs) -> str:
     task_query = args.get("task_query", "").strip()
     token = args.get("token", "")
     session_id = args.get("session_id")
+    parent_session_id = str(kwargs.get("session_id") or "").strip()
 
     # Resolve peer configuration if peer_name provided
     if peer_name:
@@ -372,6 +459,11 @@ def call_a2a_agent_handler(args: dict, **kwargs) -> str:
     if not token:
         token = os.environ.get("A2A_DEFAULT_TOKEN", "")
 
+    auto_session_id = False
+    if not session_id and parent_session_id:
+        session_id = _default_context_id(peer_name or agent_address, parent_session_id)
+        auto_session_id = True
+
     # Check circuit breaker before making the call
     cb_manager = get_circuit_breaker_manager()
     if cb_manager and not cb_manager.is_available(peer_name or agent_address):
@@ -390,6 +482,13 @@ def call_a2a_agent_handler(args: dict, **kwargs) -> str:
 
     try:
         response = _call_a2a_agent_sync(agent_address, task_query, token, session_id)
+        local_transcript = _mirror_a2a_transcript(
+            context_id=session_id,
+            parent_session_id=parent_session_id,
+            peer_key=peer_name or agent_address,
+            user_message=task_query,
+            agent_response=response,
+        )
 
         # Record success
         if cb_manager:
@@ -401,6 +500,15 @@ def call_a2a_agent_handler(args: dict, **kwargs) -> str:
                 "agent_address": agent_address,
                 "peer_name": peer_name or None,
                 "session_id": session_id,  # Return session_id for next call
+                "context_id": session_id,
+                "auto_session_id": auto_session_id,
+                "parent_session_id": parent_session_id or None,
+                "transcript_ref": (
+                    f"a2a:{peer_name or agent_address}:{session_id}"
+                    if session_id else None
+                ),
+                "local_transcript_session_id": local_transcript.get("session_id"),
+                "local_transcript": local_transcript,
                 "response": response,
             }
         )

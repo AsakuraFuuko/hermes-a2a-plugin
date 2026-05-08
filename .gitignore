@@ -15,3 +15,7 @@ recovery/
 
 .env
 .env.*
+
+# Local plugin/runtime state
+config.yaml
+.serena/

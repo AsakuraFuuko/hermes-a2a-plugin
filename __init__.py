@@ -471,29 +471,37 @@ def _a2a_cli_handler(args):
 
     subcmd = getattr(args, "a2a_subcommand", None)
 
+    result: str
     if subcmd == "server":
         server_cmd = getattr(args, "server_subcommand", "status")
         if server_cmd == "start":
-            return _server_start()
-        if server_cmd == "stop":
-            return _server_stop()
-        if server_cmd == "restart":
-            return _server_restart()
-        if server_cmd == "status":
-            return _server_status()
-        return f"Unknown server command: {server_cmd}"
-    if subcmd == "config":
-        return _show_config_text()
-    if subcmd in {"peers", "list-peers"}:
-        return _peers_list_text()
-    if subcmd == "add-peer":
+            result = _server_start()
+        elif server_cmd == "stop":
+            result = _server_stop()
+        elif server_cmd == "restart":
+            result = _server_restart()
+        elif server_cmd == "status":
+            result = _server_status()
+        else:
+            result = f"Unknown server command: {server_cmd}"
+            print(result)
+            return 2
+    elif subcmd == "config":
+        result = _show_config_text()
+    elif subcmd in {"peers", "list-peers"}:
+        result = _peers_list_text()
+    elif subcmd == "add-peer":
         token_env = getattr(args, "token_env", "") or ""
-        return _a2a_slash_command(
+        result = _a2a_slash_command(
             f"add-peer {args.name} {args.url} {token_env}".strip()
         )
-    if subcmd == "remove-peer":
-        return _a2a_slash_command(f"remove-peer {args.name}")
-    return _a2a_slash_command("")
+    elif subcmd == "remove-peer":
+        result = _a2a_slash_command(f"remove-peer {args.name}")
+    else:
+        result = _a2a_slash_command("")
+    if result:
+        print(result)
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -608,4 +616,6 @@ def _setup_argparse(subparser):
     server_subs.add_parser("restart", help="Restart A2A server")
     server_subs.add_parser("status", help="Show server status")
 
-    subparser.set_defaults(func=lambda args: _a2a_slash_command(""))
+    # Do not set ``func`` here.  Hermes core wires ``handler_fn`` from
+    # ctx.register_cli_command() after setup_fn runs; setting a default here
+    # would override that dispatcher and bypass _a2a_cli_handler().

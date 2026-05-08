@@ -117,15 +117,15 @@ class TestSlashCommands:
         result = a2a._a2a_slash_command("server status")
         assert "A2A Server" in result or "port" in result.lower()
 
-    def test_cli_peers_aliases_delegate_to_peer_list(self):
+    def test_cli_peers_aliases_delegate_to_peer_list(self, capsys):
         import a2a
 
         for subcmd in ("peers", "list-peers"):
             args = SimpleNamespace(a2a_subcommand=subcmd)
-            result = a2a._a2a_cli_handler(args)
-            assert "Configured A2A Peers" in result
+            assert a2a._a2a_cli_handler(args) == 0
+            assert "Configured A2A Peers" in capsys.readouterr().out
 
-    def test_cli_peer_mutation_commands_delegate_to_slash_handler(self, monkeypatch):
+    def test_cli_peer_mutation_commands_delegate_to_slash_handler(self, monkeypatch, capsys):
         import a2a
 
         calls = []
@@ -139,8 +139,10 @@ class TestSlashCommands:
         )
         remove_args = SimpleNamespace(a2a_subcommand="remove-peer", name="demo")
 
-        assert a2a._a2a_cli_handler(add_args) == "ok"
-        assert a2a._a2a_cli_handler(remove_args) == "ok"
+        assert a2a._a2a_cli_handler(add_args) == 0
+        assert capsys.readouterr().out.strip() == "ok"
+        assert a2a._a2a_cli_handler(remove_args) == 0
+        assert capsys.readouterr().out.strip() == "ok"
         assert calls == [
             "add-peer demo http://127.0.0.1:18888 DEMO_TOKEN",
             "remove-peer demo",

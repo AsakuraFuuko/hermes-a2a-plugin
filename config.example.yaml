@@ -1,7 +1,5 @@
-# A2A Plugin Configuration
-# Hermes Agent A2A Plugin - Configuration File
-#
-# This file configures the A2A plugin for interoperability with external A2A agents.
+# A2A Plugin Configuration Example
+# Copy this file to config.yaml and adjust local peers, tokens, and routing.
 #
 # Documentation: README.md
 # Schema: plugin.schema.yaml
@@ -26,7 +24,6 @@ enabled: true
 #   - auth: Direct auth config (optional, prefer token_env)
 
 peers:
-  # ExampleAgent (示例 Agent) - Memory and multi-agent routing
   - name: example-agent
     url: http://127.0.0.1:18800
     token_env: A2A_DEFAULT_TOKEN
@@ -45,11 +42,11 @@ peers:
 # /a2a server start.
 
 server:
-  enabled: true  # Set to false to disable auto-start
+  enabled: true
   port: 18802
   host: 0.0.0.0
   token_env: HERMES_A2A_TOKEN
-  timeout: 120  # seconds
+  timeout: 120
 
 
 # ---------------------------------------------------------------------------
@@ -74,7 +71,7 @@ runtime: {}
 # Circuit breaker, health checks, and retry logic for fault tolerance.
 #
 # Bio-inspired design:
-#   - Circuit breaker: 4 states (CLOSED → DESENSITIZED → OPEN → RECOVERING)
+#   - Circuit breaker: 4 states (CLOSED -> DESENSITIZED -> OPEN -> RECOVERING)
 #   - Inspired by receptor desensitization in cell signaling
 #   - Reference: Bhalla & Bhatt (2007) BMC Syst Biol 1:54
 
@@ -82,19 +79,19 @@ resilience:
   # Circuit Breaker - Prevents cascade failures
   circuit_breaker:
     enabled: true
-    failure_threshold: 5        # Failures before opening circuit
-    reset_timeout_ms: 60000     # Wait time before recovery attempt
-    soft_threshold: 3           # Failures before DESENSITIZED state
-    desensitized_capacity: 0.5  # 50% traffic in DESENSITIZED
-    recovery_rate_constant: 0.1 # Exponential recovery rate k
+    failure_threshold: 5
+    reset_timeout_ms: 60000
+    soft_threshold: 3
+    desensitized_capacity: 0.5
+    recovery_rate_constant: 0.1
 
   # Health Checks - Periodic peer probing
   health_check:
     enabled: true
-    interval_ms: 30000   # Check every 30 seconds
-    timeout_ms: 5000     # 5 second timeout
+    interval_ms: 30000
+    timeout_ms: 5000
 
-# Task Recovery - Persist and recover in-progress tasks
+  # Task Recovery - Persist and recover in-progress tasks
   task_recovery:
     enabled: true
     recovery_dir: ~/.hermes/plugins/a2a/recovery
@@ -106,8 +103,8 @@ resilience:
   retry:
     enabled: true
     max_retries: 3
-    base_delay_ms: 1000   # Start with 1s delay
-    max_delay_ms: 10000   # Cap at 10s
+    base_delay_ms: 1000
+    max_delay_ms: 10000
 
 
 # ---------------------------------------------------------------------------
@@ -123,22 +120,13 @@ resilience:
 #   - Bio-inspired Hill equation scoring (optional)
 
 routing:
-  default_peer: example-agent  # Fallback when no rules match
+  default_peer: example-agent
 
   # Routing rules evaluated by priority (higher first)
   rules:
-    # Example routing rule
-    - name: 示例任务
+    - name: example-status-query
       match:
-        pattern: "(状态 | 报告 | 分析 | 查询)"
-      target:
-        peer: example-agent
-      priority: 10
-
-    # Memory/research queries
-    - name: 记忆研究
-      match:
-        pattern: "(记忆 |wiki| 研究 | 笔记 | 复盘)"
+        pattern: "(status|report|analysis|query)"
       target:
         peer: example-agent
       priority: 10
@@ -146,8 +134,8 @@ routing:
   # Bio-inspired Hill equation scoring (optional)
   # When enabled, rules are scored instead of first-match-wins
   # affinity:
-  #   hill_coefficient: 1.0  # n=1 linear, n>1 threshold, n<1 dispersive
-  #   kd: 0.5                # Half-saturation constant
+  #   hill_coefficient: 1.0
+  #   kd: 0.5
   #   weights:
   #     skills: 0.4
   #     tags: 0.3
@@ -162,8 +150,8 @@ routing:
 
 storage:
   tasks_dir: ~/.hermes/a2a-tasks
-  task_ttl_hours: 24        # Delete tasks older than 24 hours
-  cleanup_interval_minutes: 60  # Cleanup every hour
+  task_ttl_hours: 24
+  cleanup_interval_minutes: 60
 
 
 # ---------------------------------------------------------------------------
@@ -182,7 +170,7 @@ observability:
   metrics:
     enabled: false
     path: /a2a/metrics
-    auth: none  # none | bearer
+    auth: none
 
 
 # ---------------------------------------------------------------------------
@@ -214,16 +202,7 @@ observability:
 #   hermes a2a server start                   # Start A2A server
 #   hermes a2a server stop                    # Stop A2A server
 #
-# Slash Commands (session compatibility):
+# Slash Commands:
 #   /a2a config
 #   /a2a list-peers
 #   /a2a add-peer <name> <url> [token_env]
-#   /a2a remove-peer <name>
-#   /a2a server status
-#   /a2a server start
-#   /a2a server stop
-#
-# Python API:
-#   from plugins.a2a.config_validator import load_config
-#   config = load_config()
-#   print(f"Peers: {[p.name for p in config.peers]}")

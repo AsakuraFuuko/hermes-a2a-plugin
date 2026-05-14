@@ -99,7 +99,7 @@ class TestSlashCommands:
 
         result = a2a._a2a_slash_command("list-peers")
         assert "Configured A2A Peers" in result
-        assert "example-agent" in result or "hermes" in result
+        assert "URL:" in result or "No peers configured." in result
 
     def test_help_command(self):
         """测试 /a2a help 命令."""

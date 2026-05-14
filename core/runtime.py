@@ -41,6 +41,10 @@ def resolve_runtime_settings(
     explicit_api_key = None
     if plugin_runtime_cfg.api_key_env:
         explicit_api_key = os.environ.get(plugin_runtime_cfg.api_key_env, "") or None
+    else:
+        inherited_api_key = main_model_cfg.get("api_key") or main_model_cfg.get("api")
+        if isinstance(inherited_api_key, str) and inherited_api_key.strip():
+            explicit_api_key = inherited_api_key.strip()
 
     explicit_base_url = plugin_runtime_cfg.base_url or main_model_cfg.get("base_url")
 

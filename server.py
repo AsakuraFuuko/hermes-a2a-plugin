@@ -71,6 +71,13 @@ logger = logging.getLogger("a2a-server")
 logger.setLevel(log_level)
 
 
+def _text_parts(text: str) -> list:
+    """Wrap text content for A2A message payloads."""
+    if not text:
+        return []
+    return [Part(root=TextPart(kind="text", text=text))]
+
+
 # -------------------------------------------------------------------------
 # Simple metrics (in-memory counters)
 # -------------------------------------------------------------------------
@@ -396,7 +403,51 @@ def _bootstrap_hermes_env() -> None:
         sys.path.insert(0, plugin_root)
 
 
+def _prefer_installed_a2a_sdk() -> None:
+    """Avoid resolving the local plugin package as the upstream A2A SDK.
+
+    This server script lives at ``plugins/a2a/server.py``. When launched as a
+    script from a profile-linked plugin checkout, Python can resolve imports
+    like ``from a2a.server...`` against this local plugin package instead of the
+    installed ``a2a`` SDK, which makes ``a2a.server`` point at this file and
+    breaks SDK submodule imports.
+    """
+
+    plugin_dir = Path(__file__).resolve().parent
+    plugin_root = str(plugin_dir)
+    plugin_init = (plugin_dir / "__init__.py").resolve()
+    try:
+        # Remove any sys.path entry whose ``a2a`` package resolves to this plugin.
+        for entry in list(sys.path):
+            try:
+                candidate = (Path(entry).resolve() / "a2a" / "__init__.py")
+            except Exception:
+                continue
+            try:
+                if candidate.exists() and candidate.resolve() == plugin_init:
+                    sys.path.remove(entry)
+            except Exception:
+                continue
+
+        while plugin_root in sys.path:
+            sys.path.remove(plugin_root)
+        sys.path.append(plugin_root)
+
+        existing = sys.modules.get("a2a")
+        existing_file = getattr(existing, "__file__", "") if existing else ""
+        if existing_file:
+            try:
+                if Path(existing_file).resolve().is_relative_to(plugin_dir):
+                    sys.modules.pop("a2a", None)
+            except AttributeError:
+                if str(Path(existing_file).resolve()).startswith(f"{plugin_root}/"):
+                    sys.modules.pop("a2a", None)
+    except Exception as e:
+        logger.debug("Could not reorder plugin path for SDK imports: %s", e)
+
+
 _bootstrap_hermes_env()
+_prefer_installed_a2a_sdk()
 
 # -------------------------------------------------------------------------
 # Session database (shared across all A2A requests)
@@ -425,6 +476,7 @@ from a2a.types import (
     AgentProvider,
     AgentSkill,
     Message,
+    Part,
     Task,
     TaskArtifactUpdateEvent,
     TaskState,
@@ -657,12 +709,9 @@ class HermesA2AAgentExecutor(AgentExecutor):
                     Message(
                         messageId=uuid.uuid4().hex[:12],
                         role="agent",
-                        parts=[
-                            TextPart(
-                                kind="text",
-                                text="Service temporarily unavailable (circuit breaker open)",
-                            )
-                        ],
+                        parts=_text_parts(
+                            "Service temporarily unavailable (circuit breaker open)"
+                        ),
                     )
                 ],
             )
@@ -815,6 +864,10 @@ class HermesA2AAgentExecutor(AgentExecutor):
             # Handle None case (e.g., when API call fails)
             if final_text is None:
                 final_text = ""
+            final_text = str(final_text).strip()
+
+            if not final_text:
+                raise RuntimeError("Hermes produced no final response text")
 
             # Record metrics
             _metrics.inc_request(success=True)
@@ -829,12 +882,12 @@ class HermesA2AAgentExecutor(AgentExecutor):
             msg = Message(
                 messageId=uuid.uuid4().hex[:12],
                 role="agent",
-                parts=[TextPart(kind="text", text=final_text)] if final_text else [],
+                parts=_text_parts(final_text),
             )
             task = Task(
                 id=incoming_task_id,
                 contextId=task_context_id,
-                status=TaskStatus(state=TaskState.completed),
+                status=TaskStatus(state=TaskState.completed, message=msg),
                 artifacts=[],
                 history=[msg],
             )
@@ -867,12 +920,12 @@ class HermesA2AAgentExecutor(AgentExecutor):
             msg = Message(
                 messageId=uuid.uuid4().hex[:12],
                 role="agent",
-                parts=[TextPart(kind="text", text=f"Internal error: {e}")],
+                parts=_text_parts(f"Internal error: {e}"),
             )
             task = Task(
                 id=incoming_task_id,
                 contextId=task_context_id,
-                status=TaskStatus(state=TaskState.failed),
+                status=TaskStatus(state=TaskState.failed, message=msg),
                 artifacts=[],
                 history=[msg],
             )

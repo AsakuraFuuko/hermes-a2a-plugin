@@ -230,7 +230,12 @@ async def _a2a_call(
                 return result_data["content"]
 
             logger.warning("Empty response from A2A agent: %s", result)
-            return "(No response from remote agent)"
+            state = status_data.get("state") or result_data.get("state") or "unknown"
+            task_id = result_data.get("id") or result.get("id")
+            raise A2AAgentError(
+                "Remote agent returned no text content "
+                f"(state={state}, task_id={task_id})."
+            )
 
         except httpx.ConnectError as e:
             if attempt == max_attempts:
@@ -783,6 +788,16 @@ async def _list_tasks(peer_url: str, token: str, context_id: str = None) -> dict
 
         result = response.json()
 
+        if isinstance(result, dict) and isinstance(result.get("error"), dict):
+            err = result["error"]
+            code = err.get("code")
+            message = str(err.get("message") or "Remote error")
+            if code == -32601:
+                raise A2AAgentError(
+                    "Remote agent does not support tasks/list over JSON-RPC"
+                )
+            raise A2AAgentError(f"{message} (code={code})")
+
         # Extract tasks from response
         if "result" in result:
             return result.get("result", {})
@@ -941,12 +956,17 @@ discover_agent_card_schema = {
     "parameters": {
         "type": "object",
         "properties": {
+            "peer_name": {
+                "type": "string",
+                "description": "Peer name from configuration (e.g. 'example-agent'). If provided, agent_address is optional.",
+                "default": "",
+            },
             "agent_address": {
                 "type": "string",
                 "description": "A2A server URL (e.g. 'http://127.0.0.1:18800')",
             },
         },
-        "required": ["agent_address"],
+        "required": [],
     },
 }
 
@@ -955,15 +975,38 @@ def discover_agent_card_handler(args: dict, **kwargs) -> str:
     """Handler for discover_agent_card tool.
 
     Args:
-        args: Dict with key: agent_address
+        args: Dict with keys: peer_name, agent_address
 
     Returns:
         JSON string with Agent Card data or error
     """
+    from ..storage.peers import get_peer_by_name
+
+    peer_name = args.get("peer_name", "").strip()
     agent_address = args.get("agent_address", "").strip()
 
+    if peer_name:
+        try:
+            peer = get_peer_by_name(peer_name)
+            if not peer:
+                return json.dumps(
+                    {
+                        "error": f"Peer '{peer_name}' not found in configuration",
+                        "success": False,
+                    }
+                )
+            agent_address = peer.get("url", "")
+        except Exception as e:
+            logger.exception("Failed to resolve peer config for discovery")
+            return json.dumps(
+                {
+                    "error": f"Failed to resolve peer config: {e}",
+                    "success": False,
+                }
+            )
+
     if not agent_address:
-        return json.dumps({"error": "agent_address is required"})
+        return json.dumps({"error": "agent_address is required (or provide peer_name)"})
 
     logger.info("A2A discovery → %s", agent_address)
 
@@ -973,6 +1016,7 @@ def discover_agent_card_handler(args: dict, **kwargs) -> str:
             {
                 "success": True,
                 "agent_address": agent_address,
+                "peer_name": peer_name or None,
                 "card": card,
             }
         )

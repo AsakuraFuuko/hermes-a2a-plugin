@@ -185,3 +185,25 @@ def test_call_a2a_agent_reports_when_no_local_mirror_without_parent(monkeypatch)
         "visible_in_default_session_list": False,
         "note": "No local mirror was written because parent_session_id or context_id was missing.",
     }
+
+
+def test_call_a2a_agent_reports_empty_remote_reply_as_error(monkeypatch):
+    def fake_call(agent_address, task_query, token, session_id=None):
+        raise a2a_tools.A2AAgentError(
+            "Remote agent returned no text content (state=completed, task_id=t-1)."
+        )
+
+    monkeypatch.setattr(a2a_tools, "_call_a2a_agent_sync", fake_call)
+
+    raw = a2a_tools.call_a2a_agent_handler(
+        {"agent_address": "http://127.0.0.1:18800", "task_query": "ping"}
+    )
+    data = json.loads(raw)
+
+    assert data == {
+        "error": (
+            "Remote agent error: Remote agent returned no text content "
+            "(state=completed, task_id=t-1)."
+        ),
+        "success": False,
+    }

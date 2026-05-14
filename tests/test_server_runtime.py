@@ -101,3 +101,42 @@ def test_summarize_runtime_for_health_exposes_debuggable_fields():
         "config_source": "plugins.a2a.runtime",
         "requested_provider": "openai-codex",
     }
+
+
+def test_resolve_runtime_inherits_main_model_api_key_for_custom_runtime():
+    """Bare custom runtime must preserve model.api_key from the main profile."""
+
+    calls = {}
+
+    def fake_resolver(*, requested, explicit_api_key, explicit_base_url):
+        calls["requested"] = requested
+        calls["explicit_api_key"] = explicit_api_key
+        calls["explicit_base_url"] = explicit_base_url
+        return {
+            "provider": requested,
+            "api_mode": "chat_completions",
+            "base_url": explicit_base_url or "",
+            "api_key": explicit_api_key or "",
+            "source": "direct-alias",
+            "credential_pool": None,
+        }
+
+    result = resolve_runtime_settings(
+        main_model_cfg={
+            "provider": "custom",
+            "default": "deepseek-v4-flash",
+            "base_url": "http://localhost:8081/v1",
+            "api_key": "profile-key",
+            "api_mode": "chat_completions",
+        },
+        plugin_runtime_cfg=A2ARuntimeConfig(),
+        resolver=fake_resolver,
+        model_override="",
+    )
+
+    assert calls == {
+        "requested": "custom",
+        "explicit_api_key": "profile-key",
+        "explicit_base_url": "http://localhost:8081/v1",
+    }
+    assert result["api_key"] == "profile-key"

@@ -90,6 +90,7 @@ def test_message_send_and_tasks_get(auth_headers: dict[str, str]):
     result = response["result"]
     assert result["kind"] == "task"
     assert result["status"]["state"] == "completed"
+    assert result["status"]["message"]["parts"][-1]["text"] == "A2A regression ok"
     assert result["history"][-1]["parts"][-1]["text"] == "A2A regression ok"
 
     task_id = result["id"]
@@ -179,6 +180,7 @@ def test_message_stream_returns_working_artifacts_and_completed_task(auth_header
     final_task = events[-1]["result"]
     assert final_task["kind"] == "task"
     assert final_task["status"]["state"] == "completed"
+    assert final_task["status"]["message"]["parts"][-1]["text"] == "stream regression ok"
     assert final_task["history"][-1]["parts"][-1]["text"] == "stream regression ok"
 
 

@@ -13,14 +13,16 @@ import os
 import subprocess
 import sys
 import time
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict
 
+from ..core.config import load_config
 from ..core.utils import (
     get_logger,
     get_hermes_home_path,
-    load_yaml_file,
     check_port_in_use,
+    get_token_from_env,
 )
 
 # Module logger
@@ -43,36 +45,15 @@ def load_server_config() -> Dict[str, Any]:
     Returns:
         Server config dict with defaults
     """
-    # Load from main plugin config (unified configuration)
     main_config_path = get_hermes_home_path() / "plugins" / "a2a" / "config.yaml"
-    config = load_yaml_file(main_config_path)
-
-    if not config or not config.get("server"):
-        # Return defaults if config not found
-        return {
-            "enabled": True,
-            "port": 18802,
-            "host": "0.0.0.0",
-            "token_env": "HERMES_A2A_TOKEN",
-            "timeout": 120,
-        }
-
-    server_config = config.get("server", {})
-
-    # Apply defaults
-    defaults = {
+    config = load_config(main_config_path)
+    return asdict(config.server) if config.server else {
         "enabled": True,
         "port": 18802,
         "host": "0.0.0.0",
         "token_env": "HERMES_A2A_TOKEN",
         "timeout": 120,
     }
-
-    for key, val in defaults.items():
-        if key not in server_config:
-            server_config[key] = val
-
-    return server_config
 
 
 def save_server_config(config: Dict[str, Any]) -> None:
@@ -111,8 +92,6 @@ def get_server_token() -> str:
     Returns:
         Token value or empty string
     """
-    from ..core.utils import get_token_from_env
-
     config = load_server_config()
     token_env = config.get("token_env", "HERMES_A2A_TOKEN")
     return get_token_from_env(token_env)

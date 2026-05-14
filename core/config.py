@@ -238,7 +238,7 @@ class ConfigValidator:
             rules = self._parse_routing_rules(raw["rules"])
 
         affinity = None
-        if "affinity" in raw:
+        if "affinity" in raw and isinstance(raw["affinity"], dict):
             affinity_raw = raw["affinity"]
             affinity = {
                 "hill_coefficient": affinity_raw.get("hill_coefficient", 1.0),

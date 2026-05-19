@@ -478,6 +478,59 @@ def test_live_push_notification_callback_5xx_does_not_break_task():
         ), decoded
 
 
+def test_live_push_notification_callback_unreachable_does_not_break_task():
+    plugin = _load_plugin()
+
+    task_id = plugin._run_sync_or_async(
+        lambda: _create_remote_task(plugin, REMOTE_ADDR, "Respond with only PUSH_UNREACHABLE_ACK")
+    )
+    assert task_id, task_id
+
+    config_id = f"cfg-push-unreachable-{uuid.uuid4().hex[:8]}"
+    create_payload = _json_result(
+        plugin.create_task_push_notification_config(
+            {
+                "agent_address": REMOTE_ADDR,
+                "task_id": task_id,
+                "id": config_id,
+                "url": "http://127.0.0.1:9/callback",
+                "push_token": "push-unreachable-secret",
+            }
+        )
+    )
+    assert create_payload["success"] is True, create_payload
+
+    subscribe_payload = _json_result(
+        plugin.subscribe_to_task(
+            {
+                "agent_address": REMOTE_ADDR,
+                "task_id": task_id,
+                "timeout": 5,
+            }
+        )
+    )
+    assert subscribe_payload["events"], subscribe_payload
+    if subscribe_payload["success"] is True:
+        assert "PUSH_UNREACHABLE_ACK" in subscribe_payload["events"], subscribe_payload
+    else:
+        assert "timed out" in str(subscribe_payload.get("error", "")).lower(), subscribe_payload
+
+    status_payload = _json_result(
+        plugin.get_task_status(
+            {
+                "agent_address": REMOTE_ADDR,
+                "task_id": task_id,
+            }
+        )
+    )
+    assert status_payload["success"] is True, status_payload
+    assert status_payload["task"]["id"] == task_id, status_payload
+    assert (
+        status_payload["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+    ), status_payload
+    assert "PUSH_UNREACHABLE_ACK" in json.dumps(status_payload, ensure_ascii=False), status_payload
+
+
 def test_live_cancel_task_on_temporary_slow_server():
     plugin = _load_plugin()
 

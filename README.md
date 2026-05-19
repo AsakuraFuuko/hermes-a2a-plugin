@@ -31,6 +31,7 @@ The live suite covers:
 - `call_a2a_agent` end-to-end response polling
 - real push notification callback delivery to a local HTTP endpoint
 - callback `5xx` failure tolerance: task completion should still be observable via task APIs even if notification delivery fails
+- callback unreachable tolerance: task completion should still be observable via task APIs even if delivery cannot connect
 
 Optional endpoint overrides:
 
@@ -43,3 +44,4 @@ Optional endpoint overrides:
 - `Task not found`: the task id usually came from an older gateway process or a different target gateway.
 - callback not received: verify the callback URL is reachable from the target gateway process and that `subscribe_to_task` or another task-producing flow actually emitted task events after the config was created.
 - callback returned non-2xx: notification delivery can fail while the task itself still reaches `TASK_STATE_COMPLETED`; verify with `get_task_status` if the streaming side times out or only shows `Working...`.
+- callback connection failed: a refused or unreachable callback endpoint can still leave the task in `TASK_STATE_COMPLETED`; use `get_task_status` to confirm the terminal state when delivery-side failures are expected.

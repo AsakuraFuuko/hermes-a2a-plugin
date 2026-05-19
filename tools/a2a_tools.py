@@ -228,6 +228,13 @@ def _request_headers(token: str, protocol_version: str) -> dict[str, str]:
     return headers
 
 
+def _build_stream_payload(message: str, session_id: str | None, protocol_version: str) -> dict:
+    """Build a protocol-appropriate streaming payload."""
+    payload = _build_send_payload(message, session_id, protocol_version)
+    payload["method"] = "SendStreamingMessage" if _is_v1_protocol(protocol_version) else "message/stream"
+    return payload
+
+
 def _run_async(coro):
     """Run an async coroutine using asyncio.run."""
     return asyncio.run(coro)
@@ -362,6 +369,18 @@ async def _a2a_call(
             if extracted:
                 return extracted
 
+            if _is_v1_protocol(protocol_version):
+                streamed = _a2a_streaming_fallback(
+                    client=client,
+                    endpoint=endpoint,
+                    headers=headers,
+                    message=message,
+                    session_id=session_id,
+                    protocol_version=protocol_version,
+                )
+                if streamed:
+                    return streamed
+
             logger.warning("Empty response from A2A agent: %s", result)
             state, task_id = _response_state_and_task_id(result)
             raise A2AAgentError(
@@ -394,6 +413,73 @@ async def _a2a_call(
             raise A2AAgentError(f"Invalid JSON response: {e}")
 
     raise A2ANetworkError("All retry attempts failed")
+
+
+def _extract_text_from_stream_event(payload: dict) -> str:
+    """Extract text from a latest- or legacy-shaped streaming event payload."""
+    if not isinstance(payload, dict):
+        return ""
+
+    result = payload.get("result", payload)
+    if not isinstance(result, dict):
+        return ""
+
+    for key in ("message", "artifactUpdate", "statusUpdate", "task", "artifact", "status"):
+        candidate = result.get(key)
+        if isinstance(candidate, dict):
+            if key == "artifactUpdate":
+                artifact = candidate.get("artifact")
+                if isinstance(artifact, dict):
+                    text = _extract_response_text({"result": artifact})
+                    if text:
+                        return text
+            text = _extract_response_text({"result": candidate})
+            if text:
+                return text
+
+    return _extract_response_text({"result": result})
+
+
+def _a2a_streaming_fallback(
+    *,
+    client: httpx.Client,
+    endpoint: str,
+    headers: dict[str, str],
+    message: str,
+    session_id: str | None,
+    protocol_version: str,
+) -> str:
+    """Fallback to streaming for v1 peers that only surface text in stream events."""
+    payload = _build_stream_payload(message, session_id, protocol_version)
+
+    accumulated = ""
+    with client.stream("POST", endpoint, json=payload, headers=headers) as resp:
+        if resp.status_code in (401, 403):
+            raise A2AAuthError(f"Authentication failed: {resp.status_code}")
+        if resp.status_code >= 500:
+            raise A2AAgentError(
+                f"Remote agent error: {resp.status_code} - {resp.text[:200]}"
+            )
+        if resp.status_code != 200:
+            raise A2ANetworkError(f"Unexpected status: {resp.status_code}")
+
+        for line in resp.iter_lines():
+            if not line:
+                continue
+            if isinstance(line, bytes):
+                line = line.decode("utf-8", "replace")
+            line = str(line).strip()
+            if not line.startswith("data: "):
+                continue
+            try:
+                payload = json.loads(line[6:])
+            except json.JSONDecodeError:
+                continue
+            text = _extract_text_from_stream_event(payload)
+            if text:
+                accumulated = text
+
+    return accumulated
 
 
 def _call_a2a_agent_sync(

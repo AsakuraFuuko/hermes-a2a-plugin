@@ -86,6 +86,41 @@ def _normalize_text(value: str) -> str:
     return str(value).strip().rstrip("。.!?").lower()
 
 
+def _collect_text_from_parts(parts: list[dict[str, Any]]) -> list[str]:
+    texts: list[str] = []
+    for part in parts or []:
+        if not isinstance(part, dict):
+            continue
+        text = part.get("text")
+        if text:
+            texts.append(str(text))
+            continue
+        root = part.get("root")
+        if isinstance(root, dict) and root.get("text"):
+            texts.append(str(root["text"]))
+    return texts
+
+
+def _extract_task_text(task: dict[str, Any]) -> str:
+    texts: list[str] = []
+
+    status = task.get("status")
+    if isinstance(status, dict):
+        message = status.get("message")
+        if isinstance(message, dict):
+            texts.extend(_collect_text_from_parts(message.get("parts", [])))
+
+    for message in task.get("history", []) or []:
+        if isinstance(message, dict):
+            texts.extend(_collect_text_from_parts(message.get("parts", [])))
+
+    for artifact in task.get("artifacts", []) or []:
+        if isinstance(artifact, dict):
+            texts.extend(_collect_text_from_parts(artifact.get("parts", [])))
+
+    return "\n".join(texts).strip()
+
+
 @pytest.mark.integration
 def test_agent_card_advertises_v1_protocol(agent_card: dict[str, Any]):
     assert agent_card["protocolVersion"] == "0.3.0"
@@ -137,6 +172,7 @@ def test_v1_send_message_and_get_task(auth_headers: dict[str, str]):
     task = get_response["result"]
     assert task["id"] == task_id
     assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert _normalize_text(_extract_task_text(task)) == "a2a v1 send ok"
 
 
 @pytest.mark.integration

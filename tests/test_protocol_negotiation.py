@@ -34,6 +34,33 @@ class _RecordingClient:
         )
         return self.responses.pop(0)
 
+    def stream(self, method, endpoint, json=None, headers=None):
+        self.calls.append(
+            {
+                "endpoint": endpoint,
+                "json": json,
+                "headers": headers or {},
+                "stream": True,
+            }
+        )
+        return self.responses.pop(0)
+
+
+class _MockStreamResponse:
+    def __init__(self, status_code, lines):
+        self.status_code = status_code
+        self._lines = lines
+        self.text = ""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def iter_lines(self):
+        yield from self._lines
+
 
 def test_v1_send_falls_back_to_legacy_method(monkeypatch):
     client = _RecordingClient(
@@ -92,6 +119,43 @@ def test_v1_get_task_falls_back_to_legacy_method(monkeypatch):
     assert result["id"] == "task-1"
     assert client.calls[0]["json"]["method"] == "GetTask"
     assert client.calls[1]["json"]["method"] == "tasks/get"
+
+
+def test_v1_send_falls_back_to_streaming_when_task_has_no_text(monkeypatch):
+    client = _RecordingClient(
+        [
+            _MockResponse(
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": "1",
+                    "result": {
+                        "task": {
+                            "id": "task-1",
+                            "contextId": "ctx-1",
+                            "status": {"state": "TASK_STATE_COMPLETED"},
+                        }
+                    },
+                },
+            ),
+            _MockStreamResponse(
+                200,
+                [
+                    'data: {"jsonrpc":"2.0","id":"1","result":{"artifactUpdate":{"artifact":{"parts":[{"text":"stream fallback ok"}]}}}}',
+                    "",
+                ],
+            ),
+        ]
+    )
+    monkeypatch.setattr(a2a_tools, "_get_http_client", lambda: client)
+
+    result = a2a_tools._run_async(
+        a2a_tools._a2a_call("http://127.0.0.1:18802", "ping", "", "ctx-1", "1.0.0")
+    )
+
+    assert result == "stream fallback ok"
+    assert client.calls[0]["json"]["method"] == "SendMessage"
+    assert client.calls[1]["json"]["method"] == "SendStreamingMessage"
 
 
 def test_v1_list_tasks_falls_back_to_legacy_method(monkeypatch):

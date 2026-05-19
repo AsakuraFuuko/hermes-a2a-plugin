@@ -187,6 +187,10 @@ def _task_state_working() -> Any:
     return _task_state_value("working")
 
 
+def _task_state_submitted() -> Any:
+    return _task_state_value("submitted")
+
+
 def _task_state_failed() -> Any:
     return _task_state_value("failed")
 
@@ -741,6 +745,11 @@ def _extract_message_content(message) -> str:
     if parts:
         texts = []
         for p in parts:
+            # A2A SDK >= 1.0 flattens text parts directly onto Part.text.
+            direct_text = getattr(p, "text", "")
+            if direct_text:
+                texts.append(direct_text)
+                continue
             # Part.root can be TextPart, FilePart, DataPart
             root = getattr(p, "root", None)
             if root is None:
@@ -985,6 +994,18 @@ class HermesA2AAgentExecutor(AgentExecutor):
                 user_text[:80],
             )
 
+            # SDK v1 task-mode streams require an initial Task event before any
+            # TaskStatusUpdateEvent / TaskArtifactUpdateEvent. Without this the
+            # handler-level consumer rejects the stream as invalid and drops the
+            # incremental updates from HTTP clients.
+            await event_queue.enqueue_event(
+                _make_task(
+                    task_id=incoming_task_id,
+                    context_id=task_context_id,
+                    status=_make_task_status(state=_task_state_submitted()),
+                )
+            )
+
             # Send working status
             await event_queue.enqueue_event(
                 _make_task_status_update_event(
@@ -1102,17 +1123,49 @@ class HermesA2AAgentExecutor(AgentExecutor):
             if _circuit_breaker:
                 _circuit_breaker.record_success()
 
-            # Send completed status
+            # Ensure the final task snapshot carries text even when no streaming
+            # delta callback fired. The SDK's task store is event-driven: once a
+            # working-status update has created the task, a later raw Task
+            # object is treated as an ignored replacement instead of the
+            # canonical final state. Persist the final reply via the normal
+            # artifact + status-update path so GetTask/ListTasks can surface it.
             msg = _make_message(
                 message_id=uuid.uuid4().hex[:12],
                 role="agent",
                 parts=_text_parts(final_text),
             )
+
+            await event_queue.enqueue_event(
+                _make_task_artifact_update_event(
+                    task_id=incoming_task_id,
+                    context_id=task_context_id,
+                    artifact_id="response",
+                    text=final_text,
+                )
+            )
+            await event_queue.enqueue_event(
+                _make_task_status_update_event(
+                    task_id=incoming_task_id,
+                    context_id=task_context_id,
+                    status=_make_task_status(
+                        state=_task_state_completed(),
+                        message=msg,
+                    ),
+                )
+            )
+
+            # Keep a fully-populated terminal Task payload for stream
+            # subscribers that want the final aggregate object immediately.
             task = _make_task(
                 task_id=incoming_task_id,
                 context_id=task_context_id,
                 status=_make_task_status(state=_task_state_completed(), message=msg),
-                artifacts=[],
+                artifacts=[
+                    Artifact(
+                        artifact_id="response",
+                        parts=_text_parts(final_text),
+                    )
+                ],
                 history=[msg],
             )
             await event_queue.enqueue_event(task)
@@ -1146,14 +1199,16 @@ class HermesA2AAgentExecutor(AgentExecutor):
                 role="agent",
                 parts=_text_parts(f"Internal error: {e}"),
             )
-            task = _make_task(
-                task_id=incoming_task_id,
-                context_id=task_context_id,
-                status=_make_task_status(state=_task_state_failed(), message=msg),
-                artifacts=[],
-                history=[msg],
+            await event_queue.enqueue_event(
+                _make_task_status_update_event(
+                    task_id=incoming_task_id,
+                    context_id=task_context_id,
+                    status=_make_task_status(
+                        state=_task_state_failed(),
+                        message=msg,
+                    ),
+                )
             )
-            await event_queue.enqueue_event(task)
 
         finally:
             # Release concurrent limit

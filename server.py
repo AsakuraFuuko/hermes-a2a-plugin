@@ -44,6 +44,7 @@ from core.config import load_config as load_a2a_config
 from core.runtime import resolve_runtime_settings, summarize_runtime_for_health
 from core.audit_middleware import A2AAuditMiddleware
 from core.server_card import build_agent_card_spec
+from core.shutdown_utils import close_loaded_http_client
 # Import resilience modules
 from resilience.health_check import (
     create_health_checker,
@@ -71,6 +72,56 @@ logging.basicConfig(
 )
 logger = logging.getLogger("a2a-server")
 logger.setLevel(log_level)
+
+
+class _ExpectedA2ALogNoiseFilter(logging.Filter):
+    """Suppress upstream SDK tracebacks for expected protocol-compat probe failures."""
+
+    _SUPPRESSED_SUBSTRINGS = (
+        "Unhandled exception in v0.3 JSONRPCAdapter",
+        "Error during stream generation in v0.3 JSONRPCAdapter",
+        "Failed to parse request params",
+        "Task was destroyed but it is pending!",
+        "Validation failure: Push notifications are not supported by the agent",
+    )
+    _SUPPRESSED_DETAILS = (
+        "Task cannot be canceled",
+        "terminal state",
+        "Push notifications are not supported by the agent",
+        'has no field named "contextId"',
+        'has no field named "id"',
+    )
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        if "Task was destroyed but it is pending!" in message:
+            return False
+
+        if not any(text in message for text in self._SUPPRESSED_SUBSTRINGS):
+            return True
+
+        exc_text = ""
+        if record.exc_info:
+            exc_text = logging.Formatter().formatException(record.exc_info)
+        elif getattr(record, "exc_text", None):
+            exc_text = str(record.exc_text)
+
+        combined = f"{message}\n{exc_text}"
+        if any(detail in combined for detail in self._SUPPRESSED_DETAILS):
+            return False
+        return True
+
+
+def _install_expected_log_noise_filters() -> None:
+    """Reduce known upstream SDK traceback noise for expected protocol probes."""
+    noise_filter = _ExpectedA2ALogNoiseFilter()
+    for logger_name in (
+        "a2a.compat.v0_3.jsonrpc_adapter",
+        "a2a.server.routes.jsonrpc_dispatcher",
+        "a2a.server.request_handlers.request_handler",
+        "asyncio",
+    ):
+        logging.getLogger(logger_name).addFilter(noise_filter)
 
 
 def _uses_proto_a2a_types() -> bool:
@@ -619,6 +670,7 @@ def _prefer_installed_a2a_sdk() -> None:
 
 _bootstrap_hermes_env()
 _prefer_installed_a2a_sdk()
+_install_expected_log_noise_filters()
 
 # -------------------------------------------------------------------------
 # Session database (shared across all A2A requests)
@@ -633,6 +685,11 @@ def _get_session_db() -> SessionDB:
         db_path = get_hermes_home() / "state.db"
         _session_db = SessionDB(db_path=db_path)
     return _session_db
+
+
+def _close_plugin_http_client() -> bool:
+    """Close the plugin's shared A2A HTTP client if this process loaded it."""
+    return close_loaded_http_client(sys.modules)
 
 
 # -------------------------------------------------------------------------
@@ -865,6 +922,10 @@ class HermesA2AAgentExecutor(AgentExecutor):
         )
         self._timeout = timeout
         logger.info("HermesA2AAgentExecutor initialised (timeout=%ds)", timeout)
+
+    def shutdown(self) -> None:
+        """Best-effort cleanup for the thread pool used by agent runs."""
+        self._executor.shutdown(wait=False, cancel_futures=True)
 
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         """Handle an incoming A2A message — forward to Hermes AIAgent, stream response."""
@@ -1428,11 +1489,13 @@ async def main(port: int, host: str, token: Optional[str]):
             recovery_manager.stop()
 
         try:
-            from tools.a2a_tools import _get_http_client
+            executor.shutdown()
+            logger.info("Agent executor stopped")
+        except Exception as e:
+            logger.warning("Error stopping agent executor: %s", e)
 
-            client = _get_http_client()
-            if not client.is_closed:
-                client.close()
+        try:
+            if _close_plugin_http_client():
                 logger.info("HTTP client closed")
         except Exception as e:
             logger.warning("Error closing HTTP client: %s", e)

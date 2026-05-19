@@ -4,5 +4,6 @@ __pycache__/
 .venv/
 venv/
 config.yaml
+a2a_runtime.pid
 recovery/
 logs/

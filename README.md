@@ -359,12 +359,14 @@ EOF
 
 ## 🎯 Roadmap
 
-### Phase 3 (进行中)
+### Phase 3 (当前状态)
 
 - [x] Circuit Breaker
 - [x] Health Check
 - [x] Task Recovery
 - [x] Observability / audit log
+- [x] Native A2A v1 runtime on `a2a-sdk 1.0.3`
+- [x] Built-in v0.3 compatibility on the same server endpoint
 - [ ] Routing 模块深化
 - [ ] Metrics 仪表盘
 

@@ -276,8 +276,8 @@ Hermes Agent                         Peer Agent
      |                                    |
 ```
 
-**Protocol:** A2A v0.3.0 JSON-RPC over HTTP
-**Message Format:** `{"kind": "text", "text": "..."}` (flat, not nested)
+**Protocol:** Native A2A v1 JSON-RPC over HTTP, with v0.3 compatibility when needed
+**Message Format:** v1 peers prefer `{"text": "..."}` parts; legacy peers may still use flat compat parts
 **Session Support:** `sessionId` parameter for multi-turn conversations
 
 ## Testing Methodology

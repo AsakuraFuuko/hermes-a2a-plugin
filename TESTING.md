@@ -2,7 +2,7 @@
 
 **版本**: v2.3.0
 **日期**: 2026-04-30
-**状态**: ✅ 79 个默认测试通过，2 个 live 测试跳过
+**状态**: ✅ 当前单测与 live protocol 回归已更新到 `a2a-sdk 1.0.3`
 
 ---
 
@@ -45,6 +45,21 @@ python3 -m pytest tests/test_integration.py -v
 # 协议回归测试，需要真实 server
 ./run_tests.sh --protocol
 ```
+
+### 当前协议回归基线
+
+```bash
+source ~/.hermes/hermes-agent/.venv/bin/activate
+HERMES_A2A_TEST_BASE_URL=http://127.0.0.1:18912 \
+HERMES_A2A_TOKEN=test-token \
+PYTHONPATH=/root/.hermes/plugins \
+pytest tests/test_protocol_regression_integration.py -q -m integration
+```
+
+当前基线覆盖：
+- 原生 A2A v1: `SendMessage`, `GetTask`, `ListTasks`, `GetExtendedAgentCard`
+- 内置 v0.3 兼容: `message/send`, `agent/getAuthenticatedExtendedCard`
+- 公开 Agent Card 同时声明 `1.0.0` 和 `0.3.0`
 
 ### 使用测试脚本
 

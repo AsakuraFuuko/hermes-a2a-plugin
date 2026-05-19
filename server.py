@@ -24,6 +24,8 @@ Token configured via --token flag or HERMES_A2A_TOKEN env var.
 
 import argparse
 import asyncio
+import contextlib
+import json
 import logging
 import os
 import queue
@@ -35,6 +37,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
 
+from pydantic import ValidationError
 from hermes_state import SessionDB
 from hermes_constants import get_hermes_home
 
@@ -971,9 +974,12 @@ async def main(port: int, host: str, token: Optional[str]):
     from a2a.server.apps.jsonrpc.fastapi_app import A2AFastAPIApplication
     import uvicorn
     from fastapi import FastAPI, Request
+    from fastapi.responses import JSONResponse
     from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+    from sse_starlette.sse import EventSourceResponse
     from starlette.middleware.base import BaseHTTPMiddleware
     import asyncio
+    from a2a.types import A2AError, A2ARequest, InternalError, InvalidParamsError, InvalidRequestError, JSONParseError, JSONRPCRequest, MethodNotFoundError
 
     a2a_config = load_a2a_config()
     audit_logger: Optional[AuditLogger] = get_audit_logger(
@@ -1047,32 +1053,16 @@ async def main(port: int, host: str, token: Optional[str]):
             return await call_next(request)
 
     class JsonRpcMethodCompatMiddleware(BaseHTTPMiddleware):
-        """Bridge latest-spec JSON-RPC method names and sync response envelopes."""
+        """Wrap latest-spec sync and stream responses after handler execution."""
 
         async def dispatch(self, request: Request, call_next):
             if request.method != "POST" or request.url.path != "/a2a/jsonrpc":
                 return await call_next(request)
 
-            raw_body = await request.body()
-            rewritten_body, original_method, rewritten_method = rewrite_jsonrpc_method_aliases(
-                raw_body
-            )
-            if original_method and rewritten_method and original_method != rewritten_method:
-                logger.info(
-                    "A2A method alias %s -> %s",
-                    original_method,
-                    rewritten_method,
-                )
-
-            async def receive():
-                return {
-                    "type": "http.request",
-                    "body": rewritten_body,
-                    "more_body": False,
-                }
-
-            request._receive = receive
             response = await call_next(request)
+
+            original_method = getattr(request.state, "original_a2a_method", None)
+            rewritten_method = getattr(request.state, "rewritten_a2a_method", None)
 
             if (
                 not original_method
@@ -1138,6 +1128,98 @@ async def main(port: int, host: str, token: Optional[str]):
     )
 
     fastapi_app: FastAPI = a2a_app.build(rpc_url="/a2a/jsonrpc")
+
+    async def jsonrpc_compat_endpoint(request: Request):
+        request_id = None
+        try:
+            raw_body = await request.body()
+            rewritten_body, original_method, rewritten_method = rewrite_jsonrpc_method_aliases(
+                raw_body
+            )
+            request.state.original_a2a_method = original_method
+            request.state.rewritten_a2a_method = rewritten_method
+            if original_method and rewritten_method and original_method != rewritten_method:
+                logger.info("A2A method alias %s -> %s", original_method, rewritten_method)
+
+            try:
+                body = json.loads(rewritten_body.decode("utf-8"))
+            except Exception as e:
+                return a2a_app._generate_error_response(
+                    None, A2AError(root=JSONParseError(message=str(e)))
+                )
+
+            if isinstance(body, dict):
+                request_id = body.get("id")
+                if request_id is not None and not isinstance(request_id, str | int):
+                    request_id = None
+
+            if not a2a_app._allowed_content_length(request):
+                return a2a_app._generate_error_response(
+                    request_id,
+                    A2AError(root=InvalidRequestError(message="Payload too large")),
+                )
+
+            try:
+                base_request = JSONRPCRequest.model_validate(body)
+            except ValidationError as e:
+                return a2a_app._generate_error_response(
+                    request_id,
+                    A2AError(root=InvalidRequestError(data=json.loads(e.json()))),
+                )
+
+            method = base_request.method
+            model_class = a2a_app.METHOD_TO_MODEL.get(method)
+            if not model_class:
+                return a2a_app._generate_error_response(
+                    request_id, A2AError(root=MethodNotFoundError())
+                )
+
+            try:
+                specific_request = model_class.model_validate(body)
+            except ValidationError as e:
+                return a2a_app._generate_error_response(
+                    request_id,
+                    A2AError(root=InvalidParamsError(data=json.loads(e.json()))),
+                )
+
+            call_context = a2a_app._context_builder.build(request)
+            call_context.state["method"] = method
+            a2a_request = A2ARequest(root=specific_request)
+            request_obj = a2a_request.root
+
+            if method in {"message/stream", "tasks/resubscribe"}:
+                request_obj = a2a_request.root
+                if method == "message/stream":
+                    stream = a2a_app.handler.on_message_send_stream(request_obj, call_context)
+                else:
+                    stream = a2a_app.handler.on_resubscribe_to_task(request_obj, call_context)
+
+                async def event_generator():
+                    async for item in stream:
+                        payload = item.root.model_dump(mode="json", exclude_none=True)
+                        if original_method and original_method != rewritten_method:
+                            payload = wrap_latest_stream_result(payload, original_method)
+                        yield {"data": json.dumps(payload, separators=(",", ":"))}
+
+                headers = {}
+                if exts := call_context.activated_extensions:
+                    headers["x-a2a-extensions"] = ", ".join(sorted(exts))
+                return EventSourceResponse(event_generator(), headers=headers)
+
+            return await a2a_app._process_non_streaming_request(
+                specific_request.id, a2a_request, call_context
+            )
+        except Exception as e:
+            logger.exception("Unhandled compat endpoint exception")
+            return a2a_app._generate_error_response(
+                request_id, A2AError(root=InternalError(message=str(e)))
+            )
+
+    for route in list(fastapi_app.router.routes):
+        if getattr(route, "path", None) == "/a2a/jsonrpc" and "POST" in getattr(route, "methods", set()):
+            fastapi_app.router.routes.remove(route)
+    fastapi_app.post("/a2a/jsonrpc")(jsonrpc_compat_endpoint)
+
     fastapi_app.title = "Hermes A2A Server"
     fastapi_app.description = "Hermes Agent as an A2A Server"
     fastapi_app.add_middleware(JsonRpcMethodCompatMiddleware)

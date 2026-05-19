@@ -110,3 +110,14 @@ def test_wrap_latest_stream_result_wraps_final_task():
     wrapped = wrap_latest_stream_result(payload, "SubscribeToTask")
 
     assert wrapped["result"]["task"]["id"] == "task-1"
+
+
+def test_rewrite_jsonrpc_method_aliases_normalizes_v1_role_enum():
+    raw, original, rewritten = rewrite_jsonrpc_method_aliases(
+        b'{"jsonrpc":"2.0","id":"1","method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"hi"}]}}}'
+    )
+
+    payload = json.loads(raw.decode("utf-8"))
+    assert original == "SendMessage"
+    assert rewritten == "message/send"
+    assert payload["params"]["message"]["role"] == "user"

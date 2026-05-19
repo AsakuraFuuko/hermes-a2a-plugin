@@ -19,7 +19,7 @@ from starlette.applications import Starlette
 from starlette.authentication import AuthCredentials
 from starlette.requests import Request
 from starlette.responses import JSONResponse
-from starlette.routing import BaseRoute, Route
+from starlette.routing import BaseRoute, Mount, Route
 
 from a2a.auth.user import User
 from a2a.client import A2ACardResolver, ClientConfig, ClientFactory
@@ -41,12 +41,17 @@ except ImportError:
     _HAS_SERVER_APPS = False
 
 try:
-    from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes
+    from a2a.server.routes import (
+        create_agent_card_routes,
+        create_jsonrpc_routes,
+        create_rest_routes,
+    )
 
     _HAS_SERVER_ROUTES = True
 except ImportError:
     create_agent_card_routes = None  # type: ignore[assignment]
     create_jsonrpc_routes = None  # type: ignore[assignment]
+    create_rest_routes = None  # type: ignore[assignment]
     _HAS_SERVER_ROUTES = False
 
 from a2a.types import (
@@ -55,6 +60,7 @@ from a2a.types import (
     AgentCard,
     AgentInterface,
     AgentSkill,
+    HTTPAuthSecurityScheme,
     AuthenticationInfo,
     CancelTaskRequest,
     DeleteTaskPushNotificationConfigRequest,
@@ -65,6 +71,8 @@ from a2a.types import (
     ListTaskPushNotificationConfigsRequest,
     Part,
     Role,
+    SecurityRequirement,
+    SecurityScheme,
     SubscribeToTaskRequest,
     Task,
     TaskPushNotificationConfig,
@@ -309,6 +317,10 @@ def _authenticated_owner_name() -> str:
     return "a2a-bearer"
 
 
+def _public_transport_url() -> str:
+    return f"{_public_base_url()}/a2a/jsonrpc"
+
+
 def _extract_bearer_token(request: Request) -> str:
     header = str(request.headers.get("authorization") or "").strip()
     if not header:
@@ -358,6 +370,55 @@ def _validate_auth_configuration() -> None:
     logger.warning(
         "A2A bearer auth is enabled but server token is missing; inbound auth enforcement is disabled"
     )
+
+
+def _build_card_security_schemes() -> dict[str, Any]:
+    if not _require_bearer_auth():
+        return {}
+    if _PROTOBUF_SDK:
+        return {
+            "bearerAuth": SecurityScheme(
+                http_auth_security_scheme=HTTPAuthSecurityScheme(
+                    scheme="bearer",
+                    bearer_format="opaque-token",
+                )
+            )
+        }
+    return {
+        "bearerAuth": {
+            "type": "http",
+            "scheme": "bearer",
+            "bearerFormat": "opaque-token",
+        }
+    }
+
+
+def _build_card_security_requirements() -> list[Any]:
+    if not _require_bearer_auth():
+        return []
+    if _PROTOBUF_SDK:
+        requirement = SecurityRequirement()
+        requirement.schemes["bearerAuth"].list.append("")
+        return [requirement]
+    return [{"bearerAuth": []}]
+
+
+def _apply_card_security(card: AgentCard, *, include_requirements: bool) -> AgentCard:
+    schemes = _build_card_security_schemes()
+    requirements = _build_card_security_requirements() if include_requirements else []
+    if _PROTOBUF_SDK:
+        if schemes:
+            for name, scheme in schemes.items():
+                card.security_schemes[name].CopyFrom(scheme)
+        if requirements:
+            card.security_requirements.extend(requirements)
+        return card
+
+    if schemes:
+        card.security_schemes = schemes
+    if requirements:
+        card.security_requirements = requirements
+    return card
 
 
 def _task_state_name(value: Any) -> str:
@@ -627,8 +688,7 @@ async def _can_reach_local_server(host: str, port: int) -> bool:
 
 def _build_agent_card() -> AgentCard:
     base_url = _public_base_url()
-    host, port = _server_bind()
-    transport_url = f"http://{host}:{port}/a2a/jsonrpc"
+    transport_url = _public_transport_url()
     if _PROTOBUF_SDK:
         card = AgentCard(
             name="Hermes A2A",
@@ -637,6 +697,7 @@ def _build_agent_card() -> AgentCard:
         )
         card.capabilities.streaming = True
         card.capabilities.push_notifications = True
+        card.capabilities.extended_agent_card = True
         card.default_input_modes.append("text")
         card.default_output_modes.extend(["text", "task-status"])
         card.supported_interfaces.add(
@@ -655,16 +716,20 @@ def _build_agent_card() -> AgentCard:
         card.skills[0].examples.extend(["hello", "summarize this text"])
         card.skills[0].input_modes.append("text")
         card.skills[0].output_modes.extend(["text", "task-status"])
-        return card
+        return _apply_card_security(card, include_requirements=False)
 
-    return AgentCard(
+    card = AgentCard(
         name="Hermes A2A",
         description="Hermes A2A platform backed by the official A2A Python SDK.",
         version="1.0.0",
         url=f"{base_url}/.well-known/agent-card.json",
         protocol_version="1.0.0",
         preferred_transport=_TRANSPORT_JSONRPC,
-        capabilities=AgentCapabilities(streaming=True, push_notifications=True),
+        capabilities=AgentCapabilities(
+            streaming=True,
+            push_notifications=True,
+            extended_agent_card=True,
+        ),
         default_input_modes=["text"],
         default_output_modes=["text", "task-status"],
         skills=[
@@ -682,6 +747,17 @@ def _build_agent_card() -> AgentCard:
             AgentInterface(transport=_TRANSPORT_JSONRPC, url=transport_url),
         ],
     )
+    return _apply_card_security(card, include_requirements=False)
+
+
+def _build_extended_agent_card() -> AgentCard:
+    if _PROTOBUF_SDK:
+        card = AgentCard()
+        card.CopyFrom(_build_agent_card())
+        return _apply_card_security(card, include_requirements=_require_bearer_auth())
+
+    card = AgentCard(**json.loads(json.dumps(_build_agent_card().model_dump(by_alias=True))))
+    return _apply_card_security(card, include_requirements=_require_bearer_auth())
 
 
 def _build_request_handler(llm: Any | None = None) -> DefaultRequestHandler:
@@ -699,7 +775,48 @@ def _build_request_handler(llm: Any | None = None) -> DefaultRequestHandler:
     }
     if _PROTOBUF_SDK:
         handler_kwargs["agent_card"] = _build_agent_card()
+        handler_kwargs["extended_agent_card"] = _build_extended_agent_card()
     return DefaultRequestHandler(**handler_kwargs)
+
+
+def _wrap_protected_route(route: BaseRoute) -> BaseRoute:
+    if isinstance(route, Mount):
+        wrapped_routes = [_wrap_protected_route(child) for child in route.routes]
+        return Mount(
+            path=route.path,
+            routes=wrapped_routes,
+            name=route.name,
+        )
+    if not isinstance(route, Route):
+        return route
+    endpoint = route.endpoint
+
+    async def _guarded_endpoint(request: Request):
+        if not _require_bearer_auth():
+            return await endpoint(request)
+        expected = _get_token()
+        if not expected:
+            if _fail_start_without_token():
+                return _auth_error_response(
+                    "Bearer authentication is enabled but server token is not configured",
+                    503,
+                )
+            return await endpoint(request)
+        token = _extract_bearer_token(request)
+        if not token:
+            return _auth_error_response("Missing bearer token", 401)
+        if token != expected:
+            return _auth_error_response("Invalid bearer token", 403)
+        _mark_request_authenticated(request)
+        return await endpoint(request)
+
+    return Route(
+        path=route.path,
+        endpoint=_guarded_endpoint,
+        methods=list(route.methods or []),
+        name=route.name,
+        include_in_schema=route.include_in_schema,
+    )
 
 
 def build_app(llm: Any | None = None):
@@ -707,15 +824,25 @@ def build_app(llm: Any | None = None):
     card = _build_agent_card()
     if _HAS_SERVER_APPS and A2AStarletteApplication is not None:
         logger.info("Falling back to manual route assembly for Hermes A2A auth-aware HTTP endpoints")
-    if _HAS_SERVER_ROUTES and create_agent_card_routes is not None and create_jsonrpc_routes is not None:
+    if (
+        _HAS_SERVER_ROUTES
+        and create_agent_card_routes is not None
+        and create_jsonrpc_routes is not None
+        and create_rest_routes is not None
+    ):
         routes: list[BaseRoute] = []
         routes.extend(_build_agent_card_routes(card))
+        rest_routes = create_rest_routes(
+            handler,
+            context_builder=_HermesA2AContextBuilder(),
+        )
         rpc_routes = create_jsonrpc_routes(
             handler,
             rpc_url="/a2a/jsonrpc",
             context_builder=_HermesA2AContextBuilder(),
         )
-        routes.extend(_wrap_rpc_route_with_bearer_auth(route) for route in rpc_routes)
+        routes.extend(_wrap_protected_route(route) for route in rpc_routes)
+        routes.extend(_wrap_protected_route(route) for route in rest_routes)
         return Starlette(routes=routes)
     raise RuntimeError("Installed a2a-sdk does not provide a supported HTTP server interface")
 

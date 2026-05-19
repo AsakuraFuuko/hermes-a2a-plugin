@@ -250,16 +250,23 @@ def test_live_cards_advertise_push_notifications():
         assert payload["success"] is True, payload
         card = payload["agent_card"]
         assert card["capabilities"]["pushNotifications"] is True, payload
+        assert card["capabilities"]["extendedAgentCard"] is True, payload
+        assert "bearerAuth" in card.get("securitySchemes", {}), payload
+        assert not card.get("securityRequirements"), payload
 
 
-def test_live_agent_card_is_anonymous_but_jsonrpc_requires_bearer():
+def test_live_agent_card_is_anonymous_but_protected_endpoints_require_bearer():
     response = httpx.get(
         f"{REMOTE_ADDR}/.well-known/agent-card.json",
         timeout=10,
         trust_env=False,
     )
     response.raise_for_status()
-    assert response.json()["capabilities"]["pushNotifications"] is True
+    public_card = response.json()
+    assert public_card["capabilities"]["pushNotifications"] is True
+    assert public_card["capabilities"]["extendedAgentCard"] is True
+    assert "bearerAuth" in public_card["securitySchemes"]
+    assert not public_card.get("securityRequirements")
 
     rpc_response = httpx.post(
         f"{REMOTE_ADDR}/a2a/jsonrpc",
@@ -268,6 +275,28 @@ def test_live_agent_card_is_anonymous_but_jsonrpc_requires_bearer():
         trust_env=False,
     )
     assert rpc_response.status_code == 401, rpc_response.text
+
+    extended_response = httpx.get(
+        f"{REMOTE_ADDR}/extendedAgentCard",
+        timeout=10,
+        trust_env=False,
+    )
+    assert extended_response.status_code == 401, extended_response.text
+
+    authed_extended = httpx.get(
+        f"{REMOTE_ADDR}/extendedAgentCard",
+        headers={
+            "Authorization": f"Bearer {A2A_TOKEN}",
+            "A2A-Version": "1.0",
+        },
+        timeout=10,
+        trust_env=False,
+    )
+    authed_extended.raise_for_status()
+    extended_card = authed_extended.json()
+    assert extended_card["capabilities"]["extendedAgentCard"] is True
+    assert "bearerAuth" in extended_card["securitySchemes"]
+    assert extended_card["securityRequirements"] == [{"schemes": {"bearerAuth": {"list": [""]}}}]
 
 
 def test_live_task_tools_and_push_notification_crud():

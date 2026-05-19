@@ -100,7 +100,14 @@ def test_register_and_build_app():
     assert len(ctx.tools) == 10
     assert len(ctx.commands) == 1
     assert len(ctx.skills) == 1
-    assert mod._build_agent_card().capabilities.push_notifications is True
+    card = mod._build_agent_card()
+    extended_card = mod._build_extended_agent_card()
+    assert card.capabilities.push_notifications is True
+    assert card.capabilities.extended_agent_card is True
+    assert "bearerAuth" in card.security_schemes
+    assert len(card.security_requirements) == 0
+    assert "bearerAuth" in extended_card.security_schemes
+    assert len(extended_card.security_requirements) == 1
     assert mod.build_app() is not None
 
 
@@ -341,6 +348,38 @@ def test_auth_config_validation_requires_token_when_enabled():
     finally:
         mod._load_config = original_load_config
         mod._get_token = original_get_token
+
+
+def test_agent_card_security_requirements_follow_auth_mode():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    original_load_config = mod._load_config
+
+    def fake_load_config():
+        return {
+            "server": {
+                "require_bearer_auth": False,
+                "allow_anonymous_agent_card": True,
+                "fail_start_without_token": True,
+                "public_base_url": "http://127.0.0.1:18803",
+            }
+        }
+
+    mod._load_config = fake_load_config
+    try:
+        card = mod._build_agent_card()
+        extended_card = mod._build_extended_agent_card()
+        assert len(card.security_schemes) == 0
+        assert len(card.security_requirements) == 0
+        assert len(extended_card.security_schemes) == 0
+        assert len(extended_card.security_requirements) == 0
+    finally:
+        mod._load_config = original_load_config
 
 
 def test_build_server_context_uses_authenticated_owner():

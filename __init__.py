@@ -1,10 +1,9 @@
-"""Hermes A2A plugin rewrite."""
+"""Hermes A2A plugin built on the official A2A SDK."""
 
 from __future__ import annotations
 
 from .adapter import register_platform
 from .cli import a2a_command, register_cli
-from .plugin_state import get_config
 from .tools.outbound import (
     CALL_A2A_AGENT_SCHEMA,
     CANCEL_TASK_SCHEMA,

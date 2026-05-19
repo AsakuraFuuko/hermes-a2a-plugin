@@ -1,34 +1,44 @@
 # A2A Plugin
 
-基于官方 `a2a-sdk` 与当前 Hermes 插件机制重写的 A2A 插件。
+Hermes plugin that exposes an inbound A2A runtime and outbound A2A client tools
+using the official `a2a-sdk`.
 
-当前实现只保留新的能力面，不兼容旧插件的历史模块划分和命令集合。插件同时提供：
-- Hermes tools: `call_a2a_agent`, `discover_agent_card`, `get_task_status`, `list_tasks`
-- Hermes tools: `call_a2a_agent`, `discover_agent_card`, `get_task_status`, `cancel_task`, `list_tasks`
-- Hermes slash/CLI: `/a2a ...` 与 `hermes a2a ...`
-- Hermes platform: `a2a_gateway`
-- 入站 A2A runtime：按官方 SDK server 路径暴露 `/.well-known/agent-card.json` 和 `/a2a/jsonrpc`
+This rewrite intentionally drops the legacy implementation shape and keeps only
+the current Hermes plugin surfaces:
+- plugin tools
+- `/a2a` session command
+- `hermes a2a` CLI command
+- `a2a_gateway` platform adapter
+- inbound A2A runtime served through the official SDK server stack
 
-## 当前能力
+## Features
 
-- outbound 调用走官方 `a2a-sdk` client
-- inbound server 走官方 `a2a-sdk` server
-- inbound 请求会真实桥接到 Hermes `AIAgent`
-- 支持 bearer token 保护入站 JSON-RPC
-- runtime 侧复用 Hermes 主配置的 provider/model/toolsets/fallback
-- 插件内可管理 peers 和 runtime 生命周期
+- outbound calls via official `a2a-sdk` client transports
+- inbound runtime via official `a2a-sdk` server routes
+- Hermes `AIAgent` execution bridge for inbound A2A requests
+- bearer-token protection for inbound JSON-RPC
+- plugin-local peer management and runtime lifecycle commands
+- runtime configuration that can reuse Hermes provider/model/toolset settings
 
-## 配置
+## Files
 
-配置文件路径：
+- `runtime_server.py`: inbound runtime
+- `tools/outbound.py`: outbound client tools
+- `adapter.py`: `a2a_gateway` platform registration
+- `cli.py`: slash and CLI command surface
+- `storage/server.py`: managed runtime helpers
+- `storage/peers.py`: peer persistence helpers
+- `sdk_loader.py`: upstream `a2a-sdk` import isolation
+
+## Configuration
+
+Primary config path:
 
 ```text
 ~/.hermes/plugins/a2a/config.yaml
 ```
 
-示例见 [config.example.yaml](/root/.hermes/plugins/a2a/config.example.yaml)。
-
-关键项：
+Example:
 
 ```yaml
 enabled: true
@@ -62,7 +72,9 @@ runtime:
   max_iterations: 90
 ```
 
-## 命令
+## Commands
+
+CLI:
 
 ```bash
 hermes a2a config
@@ -80,7 +92,7 @@ hermes a2a cancel <peer_name> <task_id>
 hermes a2a tasks <peer_name>
 ```
 
-会话内同样可用：
+Session command:
 
 ```text
 /a2a config
@@ -90,12 +102,11 @@ hermes a2a tasks <peer_name>
 /a2a call demo hello
 ```
 
-## 验证
+## Validation
 
-当前已完成的验证：
+Validated during development with:
 
-- `python -m py_compile` 通过
-- `pytest tests/test_smoke.py -q` 通过
-- 真实启动临时 runtime 于 `127.0.0.1:18812`
-- 真实获取 agent card 成功
-- 真实通过官方 `a2a-sdk` client 调用新 runtime，返回 Hermes `AIAgent` 响应成功
+- `python -m py_compile` on plugin modules
+- `pytest tests/test_smoke.py -q`
+- live agent card fetch against the rewritten runtime
+- live `a2a-sdk` client call into the rewritten runtime with Hermes response

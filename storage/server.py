@@ -7,14 +7,9 @@ import signal
 import subprocess
 import sys
 import time
-from pathlib import Path
 
 from ..core.utils import check_port_in_use, plugin_home
 from ..plugin_state import get_config
-
-
-def _agent_repo_root() -> Path:
-    return Path(__file__).resolve().parents[3] / "hermes-agent"
 
 
 def pid_file() -> Path:
@@ -46,9 +41,6 @@ def start_runtime() -> dict:
     log_file.parent.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     search_paths = [str(plugin_home().parent)]
-    repo_root = _agent_repo_root()
-    if repo_root.exists():
-        search_paths.append(str(repo_root))
     current_pythonpath = env.get("PYTHONPATH", "").strip()
     if current_pythonpath:
         search_paths.append(current_pythonpath)

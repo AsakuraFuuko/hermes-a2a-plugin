@@ -776,42 +776,97 @@ def _build_request_handler(llm: Any | None = None) -> DefaultRequestHandler:
     if _PROTOBUF_SDK:
         handler_kwargs["agent_card"] = _build_agent_card()
         handler_kwargs["extended_agent_card"] = _build_extended_agent_card()
-    return DefaultRequestHandler(**handler_kwargs)
+    handler = DefaultRequestHandler(**handler_kwargs)
+    _install_safe_active_task_registry_cleanup(handler)
+    return handler
+
+
+async def _cancel_and_wait(task: Any, *, timeout: float = 2.0) -> None:
+    if not isinstance(task, asyncio.Task):
+        return
+    if not task.done():
+        task.cancel()
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        await asyncio.wait_for(task, timeout=timeout)
+
+
+async def _wait_task_exit(task: Any, *, timeout: float = 0.2) -> bool:
+    if not isinstance(task, asyncio.Task):
+        return True
+    if task.done():
+        return True
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        return task.done()
+    except Exception:
+        return True
+    return True
+
+
+async def _shutdown_active_task_runtime(active_task: Any) -> None:
+    request_queue = getattr(active_task, "_request_queue", None)
+    if request_queue is not None:
+        shutdown = getattr(request_queue, "shutdown", None)
+        if callable(shutdown):
+            with contextlib.suppress(Exception):
+                shutdown(immediate=True)
+
+    for attr_name in ("_event_queue_agent", "_event_queue_subscribers"):
+        queue = getattr(active_task, attr_name, None)
+        close = getattr(queue, "close", None)
+        if callable(close):
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(close(immediate=True), timeout=2)
+
+    await _cancel_and_wait(getattr(active_task, "_producer_task", None))
+    await _cancel_and_wait(getattr(active_task, "_consumer_task", None))
+
+    finished = getattr(active_task, "_is_finished", None)
+    if isinstance(finished, asyncio.Event):
+        finished.set()
+
+
+async def _settle_active_task_runtime(active_task: Any, *, settle_timeout: float = 0.2) -> None:
+    producer_task = getattr(active_task, "_producer_task", None)
+    consumer_task = getattr(active_task, "_consumer_task", None)
+    producer_done = await _wait_task_exit(producer_task, timeout=settle_timeout)
+    consumer_done = await _wait_task_exit(consumer_task, timeout=settle_timeout)
+    if producer_done and consumer_done:
+        return
+    await _shutdown_active_task_runtime(active_task)
+
+
+def _install_safe_active_task_registry_cleanup(handler: Any) -> None:
+    registry = getattr(handler, "_active_task_registry", None)
+    if registry is None or getattr(registry, "_hermes_safe_cleanup_installed", False):
+        return
+
+    cleanup_tasks = getattr(registry, "_cleanup_tasks", None)
+    remove_task = getattr(registry, "_remove_task", None)
+    if not isinstance(cleanup_tasks, set) or not callable(remove_task):
+        return
+
+    async def _cleanup_then_remove(active_task: Any) -> None:
+        await _settle_active_task_runtime(active_task)
+        await remove_task(active_task.task_id)
+
+    def _safe_on_active_task_cleanup(active_task: Any) -> None:
+        logger.debug("Hermes safe cleanup scheduled for active task %s", getattr(active_task, "task_id", ""))
+        task = asyncio.create_task(
+            _cleanup_then_remove(active_task),
+            name=f"cleanup:{getattr(active_task, 'task_id', 'unknown')}",
+        )
+        cleanup_tasks.add(task)
+        task.add_done_callback(cleanup_tasks.discard)
+
+    registry._on_active_task_cleanup = _safe_on_active_task_cleanup
+    registry._hermes_safe_cleanup_installed = True
 
 
 async def _drain_handler_runtime(handler: Any) -> None:
     if handler is None:
         return
-
-    async def _cancel_and_wait(task: Any, *, timeout: float = 2.0) -> None:
-        if not isinstance(task, asyncio.Task):
-            return
-        if not task.done():
-            task.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await asyncio.wait_for(task, timeout=timeout)
-
-    async def _shutdown_active_task(active_task: Any) -> None:
-        request_queue = getattr(active_task, "_request_queue", None)
-        if request_queue is not None:
-            shutdown = getattr(request_queue, "shutdown", None)
-            if callable(shutdown):
-                with contextlib.suppress(Exception):
-                    shutdown(immediate=True)
-
-        for attr_name in ("_event_queue_agent", "_event_queue_subscribers"):
-            queue = getattr(active_task, attr_name, None)
-            close = getattr(queue, "close", None)
-            if callable(close):
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(close(immediate=True), timeout=2)
-
-        await _cancel_and_wait(getattr(active_task, "_producer_task", None))
-        await _cancel_and_wait(getattr(active_task, "_consumer_task", None))
-
-        finished = getattr(active_task, "_is_finished", None)
-        if isinstance(finished, asyncio.Event):
-            finished.set()
 
     running_agents = getattr(handler, "_running_agents", None)
     running_agents_lock = getattr(handler, "_running_agents_lock", None)
@@ -835,7 +890,7 @@ async def _drain_handler_runtime(handler: Any) -> None:
         ]
 
     for active_task in active_tasks:
-        await _shutdown_active_task(active_task)
+        await _shutdown_active_task_runtime(active_task)
 
     for cleanup_task in cleanup_tasks:
         await _cancel_and_wait(cleanup_task)

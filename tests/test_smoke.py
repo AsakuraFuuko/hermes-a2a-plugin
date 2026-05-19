@@ -305,6 +305,65 @@ def test_drain_handler_runtime_cleans_v2_active_tasks_and_background_tasks():
     asyncio.run(_run())
 
 
+def test_install_safe_active_task_registry_cleanup_waits_for_finished_tasks():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class FakeActiveTask:
+        def __init__(self, producer_task, consumer_task):
+            self.task_id = "task-finished"
+            self._producer_task = producer_task
+            self._consumer_task = consumer_task
+            self._request_queue = None
+            self._event_queue_agent = None
+            self._event_queue_subscribers = None
+            self._is_finished = asyncio.Event()
+            self._is_finished.set()
+
+    class FakeRegistry:
+        def __init__(self):
+            self._cleanup_tasks = set()
+            self.removed = []
+
+        async def _remove_task(self, task_id):
+            self.removed.append(task_id)
+
+    class FakeHandler:
+        def __init__(self, registry):
+            self._active_task_registry = registry
+
+    async def _short_producer():
+        await asyncio.sleep(0.01)
+
+    async def _short_consumer():
+        await asyncio.sleep(0.01)
+
+    async def _run():
+        registry = FakeRegistry()
+        handler = FakeHandler(registry)
+        mod._install_safe_active_task_registry_cleanup(handler)
+
+        producer_task = asyncio.create_task(_short_producer())
+        consumer_task = asyncio.create_task(_short_consumer())
+        active_task = FakeActiveTask(producer_task, consumer_task)
+
+        registry._on_active_task_cleanup(active_task)
+        cleanup_task = next(iter(registry._cleanup_tasks))
+        await cleanup_task
+
+        assert registry.removed == ["task-finished"]
+        assert producer_task.done() is True
+        assert consumer_task.done() is True
+        assert registry._cleanup_tasks == set()
+        assert getattr(registry, "_hermes_safe_cleanup_installed", False) is True
+
+    asyncio.run(_run())
+
+
 def test_push_notification_helpers():
     sys.path.insert(0, "/root/.hermes/hermes-agent")
     root = Path(__file__).resolve().parents[1]

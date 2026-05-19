@@ -12,6 +12,52 @@ def test_plugin_importable():
     assert spec and spec.loader
 
 
+def test_runtime_timeout_helpers():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    assert mod._outbound_client_timeout_seconds() > 0
+    assert mod._outbound_poll_interval_seconds() > 0
+    assert mod._is_terminal_task_state("completed") is True
+    assert mod._is_terminal_task_state("working") is False
+
+
+def test_collect_task_result_prefers_artifact_text():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class FakePart:
+        def __init__(self, text):
+            self.text = text
+
+    class FakeArtifact:
+        def __init__(self, parts):
+            self.parts = parts
+
+    class FakeMessage:
+        def __init__(self, parts):
+            self.parts = parts
+
+    class FakeStatus:
+        def __init__(self, message):
+            self.message = message
+
+    class FakeTask:
+        def __init__(self):
+            self.artifacts = [FakeArtifact([FakePart("final answer")])]
+            self.status = FakeStatus(FakeMessage([FakePart("Working...")]))
+
+    assert mod._collect_task_result_text(FakeTask()) == ["final answer"]
+
+
 def test_register_and_build_app():
     sys.path.insert(0, "/root/.hermes/hermes-agent")
     root = Path(__file__).resolve().parents[1]

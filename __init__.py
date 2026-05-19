@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Optional
@@ -52,6 +53,12 @@ from a2a.types import (
     TaskState,
     TaskStatus,
 )
+
+try:
+    from a2a.types.a2a_pb2 import GetTaskRequest, SendMessageConfiguration
+except ImportError:
+    GetTaskRequest = None  # type: ignore[assignment]
+    SendMessageConfiguration = None  # type: ignore[assignment]
 from gateway.config import PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from hermes_constants import get_hermes_home
@@ -155,6 +162,59 @@ def _inbound_llm_timeout_seconds() -> float | None:
     except (TypeError, ValueError):
         return None
     return timeout if timeout > 0 else None
+
+
+def _outbound_client_timeout_seconds() -> float:
+    runtime = _load_config().get("runtime")
+    if isinstance(runtime, dict):
+        raw = runtime.get("client_timeout_seconds")
+        if raw not in (None, ""):
+            try:
+                timeout = float(raw)
+                if timeout > 0:
+                    return timeout
+            except (TypeError, ValueError):
+                pass
+    return 180.0
+
+
+def _outbound_poll_interval_seconds() -> float:
+    runtime = _load_config().get("runtime")
+    if isinstance(runtime, dict):
+        raw = runtime.get("client_poll_interval_seconds")
+        if raw not in (None, ""):
+            try:
+                interval = float(raw)
+                if interval > 0:
+                    return interval
+            except (TypeError, ValueError):
+                pass
+    return 2.0
+
+
+def _task_state_name(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip().lower()
+    try:
+        return str(int(value))
+    except Exception:
+        return str(value).strip().lower()
+
+
+def _is_terminal_task_state(value: Any) -> bool:
+    state = _task_state_name(value)
+    return state in {
+        "completed",
+        "failed",
+        "canceled",
+        "rejected",
+        str(getattr(TaskState, "TASK_STATE_COMPLETED", "")),
+        str(getattr(TaskState, "TASK_STATE_FAILED", "")),
+        str(getattr(TaskState, "TASK_STATE_CANCELED", "")),
+        str(getattr(TaskState, "TASK_STATE_REJECTED", "")),
+    }
 
 
 async def _can_reach_local_server(host: str, port: int) -> bool:
@@ -355,6 +415,84 @@ def _collect_client_event_text(event: Any) -> list[str]:
         return texts
 
     return texts
+
+
+def _extract_task_from_event(event: Any) -> Any | None:
+    if event is None:
+        return None
+    if isinstance(event, tuple) and len(event) == 2:
+        task, _update = event
+        return task
+    if hasattr(event, "HasField") and callable(getattr(event, "HasField", None)):
+        try:
+            if event.HasField("task"):
+                return event.task
+        except Exception:
+            pass
+    if hasattr(event, "status") and _task_identifier(event):
+        return event
+    return None
+
+
+def _task_identifier(task: Any) -> str:
+    if task is None:
+        return ""
+    return str(getattr(task, "id", "") or "").strip()
+
+
+def _task_status_state(task: Any) -> Any:
+    if task is None:
+        return None
+    status = getattr(task, "status", None)
+    if status is None:
+        return None
+    return getattr(status, "state", None)
+
+
+def _task_history_text(task: Any) -> list[str]:
+    if task is None:
+        return []
+    texts: list[str] = []
+    for message in getattr(task, "history", []) or []:
+        texts.extend(_extract_message_text(message))
+    return texts
+
+
+def _collect_task_result_text(task: Any) -> list[str]:
+    artifact_texts: list[str] = []
+    if task is None:
+        return artifact_texts
+    for artifact in getattr(task, "artifacts", []) or []:
+        artifact_texts.extend(_extract_artifact_text(artifact))
+    if artifact_texts:
+        return [text for text in artifact_texts if text]
+    texts: list[str] = []
+    status_message = getattr(getattr(task, "status", None), "message", None)
+    texts.extend(_extract_message_text(status_message))
+    return [text for text in texts if text]
+
+
+async def _poll_task_until_terminal(
+    client: Any,
+    task_id: str,
+    *,
+    deadline: float,
+    poll_interval: float,
+) -> Any:
+    if not task_id:
+        return None
+    while True:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"A2A task polling timed out for task_id={task_id}")
+        if _PROTOBUF_SDK:
+            if GetTaskRequest is None:
+                raise RuntimeError("GetTaskRequest is unavailable in installed a2a-sdk")
+            task = await client.get_task(GetTaskRequest(id=task_id))
+        else:
+            task = await client.get_task({"id": task_id})
+        if _is_terminal_task_state(_task_status_state(task)):
+            return task
+        await asyncio.sleep(poll_interval)
 
 
 class _HermesA2AExecutor(AgentExecutor):
@@ -577,22 +715,32 @@ def call_a2a_agent(args: dict, **_: Any) -> str:
         headers = {}
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        async with httpx.AsyncClient(timeout=30, headers=headers) as httpx_client:
+        client_timeout = _outbound_client_timeout_seconds()
+        poll_interval = _outbound_poll_interval_seconds()
+        deadline = time.monotonic() + client_timeout
+        async with httpx.AsyncClient(timeout=client_timeout, headers=headers) as httpx_client:
             resolver = A2ACardResolver(httpx_client, agent_address.rstrip("/"))
             card = await resolver.get_agent_card()
-            factory = ClientFactory(ClientConfig(httpx_client=httpx_client))
+            factory = ClientFactory(
+                ClientConfig(
+                    httpx_client=httpx_client,
+                    streaming=False,
+                    polling=True,
+                )
+            )
             client = factory.create(card)
             if _PROTOBUF_SDK:
-                from a2a.types.a2a_pb2 import SendMessageConfiguration, SendMessageRequest
+                from a2a.types.a2a_pb2 import SendMessageRequest
 
                 message = Message(
                     role=Role.ROLE_USER,
                     message_id=str(uuid.uuid4()),
                     parts=[Part(text=task_query)],
                 )
+                configuration = SendMessageConfiguration(return_immediately=True)
                 request = SendMessageRequest(
                     message=message,
-                    configuration=SendMessageConfiguration(),
+                    configuration=configuration,
                 )
             else:
                 message = Message(
@@ -602,12 +750,27 @@ def call_a2a_agent(args: dict, **_: Any) -> str:
                 )
                 request = message
             texts: list[str] = []
+            terminal_task: Any | None = None
             async for event in client.send_message(request):
                 texts.extend(_collect_client_event_text(event))
+                event_task = _extract_task_from_event(event)
+                if event_task is not None:
+                    task_id = _task_identifier(event_task)
+                    if task_id and not _is_terminal_task_state(_task_status_state(event_task)):
+                        terminal_task = await _poll_task_until_terminal(
+                            client,
+                            task_id,
+                            deadline=deadline,
+                            poll_interval=poll_interval,
+                        )
+                    else:
+                        terminal_task = event_task
+            if terminal_task is not None:
+                texts = _collect_task_result_text(terminal_task) or texts
             return {
                 "success": True,
                 "agent_address": agent_address,
-                "response": "\n".join(t for t in texts if t).strip(),
+                "response": "\n".join(dict.fromkeys(t for t in texts if t)).strip(),
             }
 
     try:

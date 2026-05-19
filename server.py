@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-A2A Server — exposes Hermes Agent as an A2A v0.3.0 Server.
+A2A Server — exposes Hermes Agent as an A2A Server.
 
 Part of the A2A Plugin (~/.hermes/plugins/a2a/).
 
@@ -41,6 +41,7 @@ from hermes_constants import get_hermes_home
 from core.config import load_config as load_a2a_config
 from core.runtime import resolve_runtime_settings, summarize_runtime_for_health
 from core.audit_middleware import A2AAuditMiddleware
+from core.server_card import build_agent_card_spec
 
 # Import resilience modules
 from resilience.health_check import (
@@ -471,10 +472,7 @@ from a2a.server.agent_execution import AgentExecutor
 from a2a.server.agent_execution.context import RequestContext
 from a2a.server.events.event_queue import EventQueue
 from a2a.types import (
-    AgentCapabilities,
     AgentCard,
-    AgentProvider,
-    AgentSkill,
     Message,
     Part,
     Task,
@@ -951,75 +949,9 @@ class HermesA2AAgentExecutor(AgentExecutor):
 # Agent Card builder
 # -------------------------------------------------------------------------
 def _build_agent_card(port: int, host: str) -> AgentCard:
-    """Build the Hermes A2A Agent Card with env var overrides."""
-    agent_name = os.environ.get("HERMES_A2A_AGENT_NAME", "Hermes")
-    agent_skills_env = os.environ.get("HERMES_A2A_AGENT_SKILLS", "")
-    # timeout = int(os.environ.get("HERMES_A2A_TIMEOUT", "120"))  # Unused
-
-    # Default skills
-    default_skills = [
-        AgentSkill(
-            id="general-assistant",
-            name="General Assistant",
-            description="General-purpose Q&A, research, writing, and analysis",
-            tags=[],
-        ),
-        AgentSkill(
-            id="coding",
-            name="Coding",
-            description="Code review, debugging, refactoring, and implementation",
-            tags=[],
-        ),
-        AgentSkill(
-            id="file-operations",
-            name="File Operations",
-            description="Read, write, search, and edit files on the filesystem",
-            tags=[],
-        ),
-        AgentSkill(
-            id="web-search",
-            name="Web Search",
-            description="Search the web and extract content from URLs",
-            tags=[],
-        ),
-        AgentSkill(
-            id="terminal",
-            name="Terminal",
-            description="Execute shell commands and manage processes",
-            tags=[],
-        ),
-    ]
-
-    # If env var specifies skill IDs, filter to those
-    if agent_skills_env:
-        skill_ids = [s.strip() for s in agent_skills_env.split(",") if s.strip()]
-        skills = [s for s in default_skills if s.id in skill_ids] or default_skills
-    else:
-        skills = default_skills
-
-    base_url = f"http://{host}:{port}"
-
-    return AgentCard(
-        name=agent_name,
-        description=(
-            "Hermes Agent — a general-purpose AI assistant powered by Claude. "
-            "Supports tools, file operations, web search, terminal commands, and more. "
-            "Connect via A2A for bidirectional agent-to-agent communication."
-        ),
-        url=f"{base_url}/a2a/jsonrpc",
-        version="1.0",
-        defaultInputModes=["text"],
-        defaultOutputModes=["text"],
-        provider=AgentProvider(
-            organization="hermes-agent",
-            url=base_url,
-        ),
-        skills=skills,
-        capabilities=AgentCapabilities(
-            streaming=True,
-            pushNotifications=False,
-        ),
-    )
+    """Build the Hermes A2A Agent Card."""
+    card_spec = build_agent_card_spec(port, host)
+    return AgentCard.model_validate(card_spec)
 
 
 # -------------------------------------------------------------------------
@@ -1126,7 +1058,7 @@ async def main(port: int, host: str, token: Optional[str]):
 
     fastapi_app: FastAPI = a2a_app.build(rpc_url="/a2a/jsonrpc")
     fastapi_app.title = "Hermes A2A Server"
-    fastapi_app.description = "Hermes Agent as an A2A v0.3.0 Server"
+    fastapi_app.description = "Hermes Agent as an A2A Server"
     fastapi_app.add_middleware(TimingMiddleware)
     fastapi_app.add_middleware(BearerAuthMiddleware)
     if audit_logger:

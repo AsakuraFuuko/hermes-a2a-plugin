@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A2A Tools — Interoperability with External A2A Agents.
 
-Implements the official A2A v0.3.0 protocol via manual JSON-RPC over httpx,
+Implements version-aware A2A JSON-RPC calls over httpx,
 allowing Hermes to call external A2A agents.
 
 Usage:
@@ -26,6 +26,11 @@ from typing import Optional
 
 import httpx
 
+from ..core.agent_card import (
+    detect_protocol_version,
+    extract_primary_endpoint,
+    normalize_agent_card,
+)
 from ..core.utils import get_logger
 
 # Module logger
@@ -35,6 +40,7 @@ logger = get_logger("tools")
 # Connection pool for A2A HTTP requests
 # ---------------------------------------------------------------------------
 _http_client: Optional[httpx.Client] = None
+_agent_card_cache: dict[str, dict] = {}
 
 
 def _get_http_client() -> httpx.Client:
@@ -58,6 +64,107 @@ def _get_executor() -> ThreadPoolExecutor:
     if _executor is None:
         _executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="a2a-")
     return _executor
+
+
+def _resolve_jsonrpc_endpoint(peer_url: str, card: dict | None = None) -> str:
+    """Resolve the best JSON-RPC endpoint from a base URL or Agent Card."""
+    if card:
+        endpoint = extract_primary_endpoint(card)
+        if endpoint:
+            return endpoint
+
+    base = (peer_url or "").strip()
+    if not base:
+        return ""
+    if base.endswith("/a2a/jsonrpc"):
+        return base
+    return f"{base.rstrip('/')}/a2a/jsonrpc"
+
+
+def _is_v1_protocol(protocol_version: str) -> bool:
+    """Return whether a declared protocol version should use v1 builders."""
+    version = (protocol_version or "").strip()
+    return version.startswith("1.")
+
+
+def _cached_agent_card(peer_url: str) -> dict:
+    """Fetch and cache a peer Agent Card for short-lived version negotiation."""
+    cache_key = peer_url.rstrip("/")
+    cached = _agent_card_cache.get(cache_key)
+    now = time.time()
+    if cached and now - cached.get("ts", 0) < 60:
+        return cached.get("card", {})
+
+    card = _discover_agent_card_sync(peer_url)
+    _agent_card_cache[cache_key] = {"ts": now, "card": card}
+    return card
+
+
+def _build_send_payload(message: str, session_id: str | None, protocol_version: str) -> dict:
+    """Build a protocol-appropriate send payload."""
+    import uuid
+
+    request_id = f"hermes-{uuid.uuid4().hex[:8]}"
+    message_id = f"msg-{uuid.uuid4().hex[:8]}"
+
+    if _is_v1_protocol(protocol_version):
+        payload = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "message/send",
+            "params": {
+                "message": {
+                    "messageId": message_id,
+                    "role": "ROLE_USER",
+                    "parts": [{"text": message}],
+                }
+            },
+        }
+    else:
+        payload = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "message/send",
+            "params": {
+                "message": {
+                    "messageId": message_id,
+                    "role": "user",
+                    "parts": [{"kind": "text", "text": message}],
+                }
+            },
+        }
+
+    if session_id:
+        payload["params"]["message"]["contextId"] = session_id
+
+    return payload
+
+
+def _build_task_get_payload(task_id: str) -> dict:
+    """Build a tasks/get JSON-RPC payload."""
+    import uuid
+
+    return {
+        "jsonrpc": "2.0",
+        "id": f"hermes-{uuid.uuid4().hex[:8]}",
+        "method": "tasks/get",
+        "params": {"id": task_id},
+    }
+
+
+def _build_tasks_list_payload(context_id: str | None = None) -> dict:
+    """Build a tasks/list JSON-RPC payload."""
+    import uuid
+
+    payload = {
+        "jsonrpc": "2.0",
+        "id": f"hermes-{uuid.uuid4().hex[:8]}",
+        "method": "tasks/list",
+        "params": {},
+    }
+    if context_id:
+        payload["params"]["contextId"] = context_id
+    return payload
 
 
 def _run_async(coro):
@@ -100,7 +207,11 @@ class A2AAgentError(A2AError):
 
 
 async def _a2a_call(
-    peer_url: str, message: str, token: str, session_id: str = None
+    peer_url: str,
+    message: str,
+    token: str,
+    session_id: str = None,
+    protocol_version: str = "",
 ) -> str:
     """Call an external A2A agent via JSON-RPC.
 
@@ -118,30 +229,9 @@ async def _a2a_call(
         A2AAuthError: 401/403 authentication failed
         A2AAgentError: Remote agent error (5xx, invalid response)
     """
-    endpoint = f"{peer_url.rstrip('/')}/a2a/jsonrpc"
-
-    # Build JSON-RPC 2.0 request (A2A v0.3.0 format)
-    import uuid
-
-    request_id = f"hermes-{uuid.uuid4().hex[:8]}"
-
-    payload = {
-        "jsonrpc": "2.0",
-        "id": request_id,
-        "method": "message/send",
-        "params": {
-            "message": {
-                "messageId": f"msg-{uuid.uuid4().hex[:8]}",
-                "role": "user",
-                "parts": [{"kind": "text", "text": message}],
-            }
-        },
-    }
-
-    # Add contextId if provided (A2A v0.3.0: contextId groups related Tasks/Messages)
-    # Note: A2A uses 'contextId' not 'sessionId'
+    endpoint = _resolve_jsonrpc_endpoint(peer_url)
+    payload = _build_send_payload(message, session_id, protocol_version)
     if session_id:
-        payload["params"]["message"]["contextId"] = session_id
         logger.debug("A2A call with contextId: %s", session_id)
 
     headers = {
@@ -172,64 +262,13 @@ async def _a2a_call(
 
             # Parse response
             result = response.json()
-
-            # A2A v0.3.0 response format:
-            # {"jsonrpc":"2.0","id":"...","result":{"kind":"task","status":{"state":"completed","message":{"parts":[...]}}}}
-            result_data = result.get("result", {})
-            status_data = result_data.get("status", {})
-            message_data = status_data.get("message", {})
-            parts = message_data.get("parts", [])
-
-            # Extract text from parts
-            texts = []
-            for part in parts:
-                if isinstance(part, dict):
-                    # Handle both {"kind":"text","text":"..."} and {"type":"text","text":"..."}
-                    text = part.get("text")
-                    if text is None:
-                        text = part.get("content", "")
-                    if text:
-                        texts.append(text)
-                elif hasattr(part, "text"):
-                    texts.append(part.text)
-
-            if texts:
-                return "\n".join(texts)
-
-            # Fallback 1: check history (Hermes A2A Server format)
-            history = result_data.get("history", [])
-            for msg in history:
-                if isinstance(msg, dict):
-                    for part in msg.get("parts", []):
-                        if isinstance(part, dict) and part.get("kind") == "text":
-                            t = part.get("text", "")
-                            if t:
-                                texts.append(t)
-                        elif hasattr(part, "text"):
-                            texts.append(part.text)
-            if texts:
-                return "\n".join(texts)
-
-            # Fallback 2: check artifacts
-            artifacts = result_data.get("artifacts", [])
-            for artifact in artifacts:
-                for part in artifact.get("parts", []):
-                    if isinstance(part, dict) and part.get("kind") == "text":
-                        t = part.get("text", "")
-                        if t:
-                            texts.append(t)
-                    elif hasattr(part, "text"):
-                        texts.append(part.text)
-            if texts:
-                return "\n".join(texts)
-
-            # Fallback: check for direct text in result
-            if "text" in result_data:
-                return result_data["text"]
-            if "content" in result_data:
-                return result_data["content"]
+            extracted = _extract_response_text(result)
+            if extracted:
+                return extracted
 
             logger.warning("Empty response from A2A agent: %s", result)
+            result_data = result.get("result", {})
+            status_data = result_data.get("status", {})
             state = status_data.get("state") or result_data.get("state") or "unknown"
             task_id = result_data.get("id") or result.get("id")
             raise A2AAgentError(
@@ -265,15 +304,98 @@ async def _a2a_call(
 
 
 def _call_a2a_agent_sync(
-    peer_url: str, message: str, token: str, session_id: str = None
+    peer_url: str,
+    message: str,
+    token: str,
+    session_id: str = None,
+    protocol_version: str = "",
 ) -> str:
     """Synchronous wrapper for _a2a_call."""
     try:
-        return _run_async(_a2a_call(peer_url, message, token, session_id))
+        return _run_async(_a2a_call(peer_url, message, token, session_id, protocol_version))
     except A2AError:
         raise
     except Exception as e:
         raise A2ANetworkError(f"Unexpected error: {e}")
+
+
+def _negotiate_protocol_version(agent_address: str) -> str:
+    """Best-effort protocol detection using the peer Agent Card."""
+    try:
+        card = _cached_agent_card(agent_address)
+        protocol_version = detect_protocol_version(card)
+        logger.info(
+            "A2A peer negotiation → %s protocol=%s endpoint=%s",
+            agent_address,
+            protocol_version or "unknown",
+            _resolve_jsonrpc_endpoint(agent_address, card),
+        )
+        return protocol_version
+    except Exception as e:
+        logger.debug("A2A negotiation skipped for %s: %s", agent_address, e)
+        return ""
+
+
+def _collect_text_from_parts(parts: list) -> list[str]:
+    """Extract text content from mixed A2A part shapes."""
+    texts: list[str] = []
+    for part in parts or []:
+        if isinstance(part, dict):
+            text = part.get("text")
+            if text is None:
+                root = part.get("root")
+                if isinstance(root, dict):
+                    text = root.get("text")
+            if text is None:
+                text = part.get("content", "")
+            if text:
+                texts.append(str(text))
+        elif hasattr(part, "text"):
+            text = getattr(part, "text", "")
+            if text:
+                texts.append(str(text))
+        elif hasattr(part, "root"):
+            root = getattr(part, "root", None)
+            text = getattr(root, "text", "") if root is not None else ""
+            if text:
+                texts.append(str(text))
+    return texts
+
+
+def _extract_response_text(result: dict) -> str:
+    """Extract response text from an A2A JSON-RPC response across protocol shapes."""
+    result_data = result.get("result", {}) if isinstance(result, dict) else {}
+    status_data = result_data.get("status", {}) if isinstance(result_data, dict) else {}
+    message_data = status_data.get("message", {}) if isinstance(status_data, dict) else {}
+
+    texts = _collect_text_from_parts(message_data.get("parts", []))
+    if texts:
+        return "\n".join(texts)
+
+    history = result_data.get("history", []) if isinstance(result_data, dict) else []
+    for msg in history:
+        if isinstance(msg, dict):
+            texts.extend(_collect_text_from_parts(msg.get("parts", [])))
+            message_obj = msg.get("message")
+            if isinstance(message_obj, dict):
+                texts.extend(_collect_text_from_parts(message_obj.get("parts", [])))
+    if texts:
+        return "\n".join(texts)
+
+    artifacts = result_data.get("artifacts", []) if isinstance(result_data, dict) else []
+    for artifact in artifacts:
+        if isinstance(artifact, dict):
+            texts.extend(_collect_text_from_parts(artifact.get("parts", [])))
+    if texts:
+        return "\n".join(texts)
+
+    if isinstance(result_data, dict):
+        if "text" in result_data and result_data["text"]:
+            return str(result_data["text"])
+        if "content" in result_data and result_data["content"]:
+            return str(result_data["content"])
+
+    return ""
 
 
 def _default_context_id(peer_key: str, parent_session_id: str) -> str:
@@ -485,8 +607,16 @@ def call_a2a_agent_handler(args: dict, **kwargs) -> str:
 
     logger.info("A2A call → %s: %.80s", agent_address, task_query[:80])
 
+    protocol_version = _negotiate_protocol_version(agent_address)
+
     try:
-        response = _call_a2a_agent_sync(agent_address, task_query, token, session_id)
+        response = _call_a2a_agent_sync(
+            agent_address,
+            task_query,
+            token,
+            session_id,
+            protocol_version,
+        )
         local_transcript = _mirror_a2a_transcript(
             context_id=session_id,
             parent_session_id=parent_session_id,
@@ -548,7 +678,9 @@ def call_a2a_agent_handler(args: dict, **kwargs) -> str:
 # Get Task Status (Phase 2)
 # ---------------------------------------------------------------------------
 
-async def _get_task_status(peer_url: str, task_id: str, token: str) -> dict:
+async def _get_task_status(
+    peer_url: str, task_id: str, token: str, protocol_version: str = ""
+) -> dict:
     """Get the status of a specific task.
 
     Args:
@@ -564,20 +696,9 @@ async def _get_task_status(peer_url: str, task_id: str, token: str) -> dict:
         A2AAuthError: Authentication failed
         A2AAgentError: Task not found or agent error
     """
-    endpoint = f"{peer_url.rstrip('/')}/a2a/jsonrpc"
+    endpoint = _resolve_jsonrpc_endpoint(peer_url)
 
-    # Build JSON-RPC 2.0 request
-    import uuid
-    request_id = f"hermes-{uuid.uuid4().hex[:8]}"
-
-    payload = {
-        "jsonrpc": "2.0",
-        "id": request_id,
-        "method": "tasks/get",
-        "params": {
-            "id": task_id,
-        },
-    }
+    payload = _build_task_get_payload(task_id)
 
     headers = {
         "Content-Type": "application/json",
@@ -612,10 +733,12 @@ async def _get_task_status(peer_url: str, task_id: str, token: str) -> dict:
         raise A2ANetworkError(f"Timeout: {e}")
 
 
-def _get_task_status_sync(peer_url: str, task_id: str, token: str) -> dict:
+def _get_task_status_sync(
+    peer_url: str, task_id: str, token: str, protocol_version: str = ""
+) -> dict:
     """Synchronous wrapper for _get_task_status."""
     try:
-        return _run_async(_get_task_status(peer_url, task_id, token))
+        return _run_async(_get_task_status(peer_url, task_id, token, protocol_version))
     except A2AError:
         raise
     except Exception as e:
@@ -704,8 +827,12 @@ def get_task_status_handler(args: dict, **kwargs) -> str:
 
     logger.info("Get task status → %s: %s", agent_address, task_id)
 
+    protocol_version = _negotiate_protocol_version(agent_address)
+
     try:
-        task_status = _get_task_status_sync(agent_address, task_id, token)
+        task_status = _get_task_status_sync(
+            agent_address, task_id, token, protocol_version
+        )
         return json.dumps({
             "success": True,
             "agent_address": agent_address,
@@ -735,7 +862,9 @@ def get_task_status_handler(args: dict, **kwargs) -> str:
 # List Tasks (Phase 2)
 # ---------------------------------------------------------------------------
 
-async def _list_tasks(peer_url: str, token: str, context_id: str = None) -> dict:
+async def _list_tasks(
+    peer_url: str, token: str, context_id: str = None, protocol_version: str = ""
+) -> dict:
     """List all tasks (optionally filtered by contextId).
 
     Args:
@@ -751,21 +880,9 @@ async def _list_tasks(peer_url: str, token: str, context_id: str = None) -> dict
         A2AAuthError: Authentication failed
         A2AAgentError: Agent error
     """
-    endpoint = f"{peer_url.rstrip('/')}/a2a/jsonrpc"
+    endpoint = _resolve_jsonrpc_endpoint(peer_url)
 
-    import uuid
-    request_id = f"hermes-{uuid.uuid4().hex[:8]}"
-
-    payload = {
-        "jsonrpc": "2.0",
-        "id": request_id,
-        "method": "tasks/list",
-        "params": {},
-    }
-
-    # Add contextId filter if provided
-    if context_id:
-        payload["params"]["contextId"] = context_id
+    payload = _build_tasks_list_payload(context_id)
 
     headers = {
         "Content-Type": "application/json",
@@ -810,10 +927,12 @@ async def _list_tasks(peer_url: str, token: str, context_id: str = None) -> dict
         raise A2ANetworkError(f"Timeout: {e}")
 
 
-def _list_tasks_sync(peer_url: str, token: str, context_id: str = None) -> dict:
+def _list_tasks_sync(
+    peer_url: str, token: str, context_id: str = None, protocol_version: str = ""
+) -> dict:
     """Synchronous wrapper for _list_tasks."""
     try:
-        return _run_async(_list_tasks(peer_url, token, context_id))
+        return _run_async(_list_tasks(peer_url, token, context_id, protocol_version))
     except A2AError:
         raise
     except Exception as e:
@@ -1012,12 +1131,14 @@ def discover_agent_card_handler(args: dict, **kwargs) -> str:
 
     try:
         card = _discover_agent_card_sync(agent_address)
+        normalized = normalize_agent_card(card)
         return json.dumps(
             {
                 "success": True,
                 "agent_address": agent_address,
                 "peer_name": peer_name or None,
                 "card": card,
+                "normalized": normalized,
             }
         )
     except A2AAuthError as e:

@@ -607,6 +607,7 @@ class _HermesA2AAdapter(BasePlatformAdapter):
             host=host,
             port=port,
             log_level="info",
+            lifespan="off",
         )
         self._server = uvicorn.Server(config)
         self._server_task = asyncio.create_task(self._server.serve())

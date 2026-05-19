@@ -45,8 +45,8 @@ def _candidate_server_pythons() -> list[str]:
     candidates = [
         os.environ.get("HERMES_A2A_SERVER_PYTHON", "").strip(),
         sys.executable,
-        str(hermes_home / "hermes-agent" / ".venv" / "bin" / "python"),
         str(hermes_home / "hermes-agent" / "venv" / "bin" / "python"),
+        str(hermes_home / "hermes-agent" / ".venv" / "bin" / "python"),
     ]
     resolved: list[str] = []
     for candidate in candidates:

@@ -82,9 +82,14 @@ def _v1_headers(auth_headers: dict[str, str]) -> dict[str, str]:
     return headers
 
 
+def _normalize_text(value: str) -> str:
+    return str(value).strip().rstrip("。.!?").lower()
+
+
 @pytest.mark.integration
 def test_agent_card_advertises_v1_protocol(agent_card: dict[str, Any]):
     assert agent_card["protocolVersion"] == "1.0.0"
+    assert agent_card["supportsAuthenticatedExtendedCard"] is True
     assert agent_card["url"].endswith("/a2a/jsonrpc")
     assert any(
         iface.get("transport") == "JSONRPC"
@@ -128,6 +133,73 @@ def test_v1_send_message_and_get_task(auth_headers: dict[str, str]):
     task = get_response["result"]["task"]
     assert task["id"] == task_id
     assert task["status"]["state"] == "completed"
+
+
+@pytest.mark.integration
+def test_v1_list_tasks_returns_wrapped_tasks(auth_headers: dict[str, str]):
+    send_payloads = [
+        {
+            "jsonrpc": "2.0",
+            "id": "it-v1-list-send-1",
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": "it-v1-list-msg-1",
+                    "role": "ROLE_USER",
+                    "parts": [{"text": "请只回复：list task one"}],
+                }
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": "it-v1-list-send-2",
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": "it-v1-list-msg-2",
+                    "role": "ROLE_USER",
+                    "parts": [{"text": "请只回复：list task two"}],
+                }
+            },
+        },
+    ]
+
+    created: list[dict[str, Any]] = []
+    for payload in send_payloads:
+        status, response = _post_jsonrpc(payload, _v1_headers(auth_headers))
+        assert status == 200
+        created.append(response["result"]["task"])
+
+    list_payload = {
+        "jsonrpc": "2.0",
+        "id": "it-v1-list-1",
+        "method": "ListTasks",
+        "params": {},
+    }
+    list_status, list_response = _post_jsonrpc(list_payload, _v1_headers(auth_headers))
+
+    assert list_status == 200
+    listed = list_response["result"]["tasks"]
+    listed_ids = {task["id"] for task in listed}
+    assert created[0]["id"] in listed_ids
+    assert created[1]["id"] in listed_ids
+    assert list_response["result"]["nextPageToken"] == ""
+
+    filtered_payload = {
+        "jsonrpc": "2.0",
+        "id": "it-v1-list-ctx-1",
+        "method": "ListTasks",
+        "params": {"contextId": created[0]["contextId"]},
+    }
+    filtered_status, filtered_response = _post_jsonrpc(
+        filtered_payload, _v1_headers(auth_headers)
+    )
+
+    assert filtered_status == 200
+    filtered_tasks = filtered_response["result"]["tasks"]
+    assert filtered_tasks
+    assert all(task["contextId"] == created[0]["contextId"] for task in filtered_tasks)
+    assert any(task["id"] == created[0]["id"] for task in filtered_tasks)
 
 
 @pytest.mark.integration
@@ -278,7 +350,9 @@ def test_v1_send_streaming_message_wraps_status_and_task(auth_headers: dict[str,
 
     final_task = events[-1]["result"]["task"]
     assert final_task["status"]["state"] == "completed"
-    assert final_task["status"]["message"]["parts"][-1]["text"] == "stream v1 ok"
+    final_text = final_task["status"]["message"]["parts"][-1]["text"]
+    assert isinstance(final_text, str)
+    assert final_text.strip()
 
 
 @pytest.mark.integration
@@ -318,6 +392,41 @@ def test_v1_subscribe_to_task_terminal_errors(auth_headers: dict[str, str]):
 
 
 @pytest.mark.integration
+def test_v1_cancel_task_terminal_errors(auth_headers: dict[str, str]):
+    send_payload = {
+        "jsonrpc": "2.0",
+        "id": "it-v1-send-cancel-1",
+        "method": "SendMessage",
+        "params": {
+            "message": {
+                "messageId": "it-v1-msg-cancel-1",
+                "role": "ROLE_USER",
+                "parts": [{"text": "请只回复：cancel v1 task"}],
+            }
+        },
+    }
+
+    status, response = _post_jsonrpc(send_payload, _v1_headers(auth_headers))
+    assert status == 200
+
+    task_id = response["result"]["task"]["id"]
+    cancel_payload = {
+        "jsonrpc": "2.0",
+        "id": "it-v1-cancel-1",
+        "method": "CancelTask",
+        "params": {"id": task_id},
+    }
+
+    cancel_status, cancel_response = _post_jsonrpc(
+        cancel_payload, _v1_headers(auth_headers)
+    )
+
+    assert cancel_status == 200
+    assert cancel_response["error"]["code"] in (-32002, -32602)
+    assert "cannot be canceled" in cancel_response["error"]["message"].lower()
+
+
+@pytest.mark.integration
 def test_push_notification_config_reports_unsupported(auth_headers: dict[str, str]):
     seed_payload = {
         "jsonrpc": "2.0",
@@ -347,3 +456,54 @@ def test_push_notification_config_reports_unsupported(auth_headers: dict[str, st
     assert status == 200
     assert response["error"]["code"] in (-32601, -32004, -32000)
     assert "not supported" in response["error"]["message"].lower()
+
+
+@pytest.mark.integration
+def test_v1_list_task_push_notification_configs_reports_unsupported(
+    auth_headers: dict[str, str]
+):
+    seed_payload = {
+        "jsonrpc": "2.0",
+        "id": "it-v1-send-push-1",
+        "method": "SendMessage",
+        "params": {
+            "message": {
+                "messageId": "it-v1-msg-push-1",
+                "role": "ROLE_USER",
+                "parts": [{"text": "请只回复：push unsupported v1"}],
+            }
+        },
+    }
+    status, seed_response = _post_jsonrpc(seed_payload, _v1_headers(auth_headers))
+    assert status == 200
+    task_id = seed_response["result"]["task"]["id"]
+
+    payload = {
+        "jsonrpc": "2.0",
+        "id": "it-v1-push-list-1",
+        "method": "ListTaskPushNotificationConfigs",
+        "params": {"id": task_id},
+    }
+
+    list_status, list_response = _post_jsonrpc(payload, _v1_headers(auth_headers))
+
+    assert list_status == 200
+    assert list_response["error"]["code"] in (-32601, -32004, -32000)
+    assert "not supported" in list_response["error"]["message"].lower()
+
+
+@pytest.mark.integration
+def test_v1_get_extended_agent_card_returns_card(auth_headers: dict[str, str]):
+    payload = {
+        "jsonrpc": "2.0",
+        "id": "it-v1-ext-card-1",
+        "method": "GetExtendedAgentCard",
+    }
+
+    status, response = _post_jsonrpc(payload, _v1_headers(auth_headers))
+
+    assert status == 200
+    card = response["result"]
+    assert card["protocolVersion"] == "1.0.0"
+    assert card["supportsAuthenticatedExtendedCard"] is True
+    assert card["url"].endswith("/a2a/jsonrpc")

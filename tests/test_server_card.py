@@ -19,6 +19,7 @@ def test_build_agent_card_spec_defaults(monkeypatch):
     assert card["protocolVersion"] == "1.0.0"
     assert card["url"] == "http://127.0.0.1:18802/a2a/jsonrpc"
     assert card["preferredTransport"] == "JSONRPC"
+    assert card["supportsAuthenticatedExtendedCard"] is True
     assert card["supportedInterfaces"][0]["protocolVersion"] == "1.0.0"
     assert card["additionalInterfaces"][0]["transport"] == "JSONRPC"
     assert card["supportedInterfaces"][0]["url"] == card["url"]

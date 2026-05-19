@@ -1129,6 +1129,51 @@ async def main(port: int, host: str, token: Optional[str]):
 
     fastapi_app: FastAPI = a2a_app.build(rpc_url="/a2a/jsonrpc")
 
+    async def _handle_list_tasks_request(
+        body: dict[str, Any], request_id: str | int | None
+    ) -> JSONResponse:
+        params = body.get("params", {})
+        if params is None:
+            params = {}
+        if not isinstance(params, dict):
+            return a2a_app._generate_error_response(
+                request_id,
+                A2AError(
+                    root=InvalidParamsError(message="params must be an object")
+                ),
+            )
+
+        context_id = params.get("contextId")
+        if context_id is not None and not isinstance(context_id, str):
+            return a2a_app._generate_error_response(
+                request_id,
+                A2AError(
+                    root=InvalidParamsError(message="contextId must be a string")
+                ),
+            )
+
+        tasks: list[dict[str, Any]] = []
+        async with task_store.lock:
+            stored_tasks = list(task_store.tasks.values())
+
+        for task in stored_tasks:
+            payload = task.model_dump(mode="json", exclude_none=True)
+            if context_id and payload.get("contextId") != context_id:
+                continue
+            tasks.append(payload)
+
+        tasks.sort(key=lambda item: str(item.get("id") or ""))
+        return JSONResponse(
+            content={
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {
+                    "tasks": tasks,
+                    "nextPageToken": "",
+                },
+            }
+        )
+
     async def jsonrpc_compat_endpoint(request: Request):
         request_id = None
         try:
@@ -1158,6 +1203,9 @@ async def main(port: int, host: str, token: Optional[str]):
                     request_id,
                     A2AError(root=InvalidRequestError(message="Payload too large")),
                 )
+
+            if body.get("method") == "tasks/list":
+                return await _handle_list_tasks_request(body, request_id)
 
             try:
                 base_request = JSONRPCRequest.model_validate(body)

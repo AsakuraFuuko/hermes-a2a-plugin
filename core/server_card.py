@@ -69,6 +69,7 @@ def build_agent_card_spec(port: int, host: str) -> dict[str, Any]:
         "url": jsonrpc_url,
         "version": "1.0",
         "protocolVersion": protocol_version,
+        "supportsAuthenticatedExtendedCard": True,
         "preferredTransport": "JSONRPC",
         "additionalInterfaces": [
             {

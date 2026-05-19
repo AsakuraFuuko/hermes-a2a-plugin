@@ -9,6 +9,8 @@ from typing import Any, Dict, Optional
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 
+from .protocol_compat import annotate_audit_metadata
+
 
 def _parse_jsonrpc_payload(raw_body: bytes) -> Dict[str, Any]:
     if not raw_body:
@@ -37,6 +39,7 @@ class A2AAuditMiddleware(BaseHTTPMiddleware):
         method = payload.get("method") or f"{request.method} {request.url.path}"
         client_ip = request.client.host if request.client else None
         user_agent = request.headers.get("user-agent")
+        metadata = annotate_audit_metadata(payload)
 
         self.audit_logger.log_request(
             method=method,
@@ -44,6 +47,7 @@ class A2AAuditMiddleware(BaseHTTPMiddleware):
             request_id=request_id,
             client_ip=client_ip,
             user_agent=user_agent,
+            metadata=metadata,
         )
 
         start = time.perf_counter()

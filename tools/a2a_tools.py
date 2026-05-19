@@ -99,21 +99,21 @@ def _http_protocol_version(protocol_version: str) -> str:
 
 
 def _send_method_name(protocol_version: str) -> str:
-    """Return the preferred send method name for a negotiated protocol version."""
+    """Return the preferred JSON-RPC send method for a negotiated protocol version."""
     if _is_v1_protocol(protocol_version):
         return "SendMessage"
     return "message/send"
 
 
 def _task_get_method_name(protocol_version: str) -> str:
-    """Return the preferred task-get method name for a negotiated protocol version."""
+    """Return the preferred JSON-RPC get-task method for a negotiated protocol version."""
     if _is_v1_protocol(protocol_version):
         return "GetTask"
     return "tasks/get"
 
 
 def _tasks_list_method_name(protocol_version: str) -> str:
-    """Return the preferred task-list method name for a negotiated protocol version."""
+    """Return the preferred JSON-RPC list-tasks method for a negotiated protocol version."""
     if _is_v1_protocol(protocol_version):
         return "ListTasks"
     return "tasks/list"

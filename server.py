@@ -42,6 +42,7 @@ from core.config import load_config as load_a2a_config
 from core.runtime import resolve_runtime_settings, summarize_runtime_for_health
 from core.audit_middleware import A2AAuditMiddleware
 from core.server_card import build_agent_card_spec
+from core.protocol_compat import rewrite_jsonrpc_method_aliases
 
 # Import resilience modules
 from resilience.health_check import (
@@ -1041,6 +1042,34 @@ async def main(port: int, host: str, token: Optional[str]):
                     )
             return await call_next(request)
 
+    class JsonRpcMethodCompatMiddleware(BaseHTTPMiddleware):
+        """Rewrite latest-spec JSON-RPC method aliases to the local SDK's method names."""
+
+        async def dispatch(self, request: Request, call_next):
+            if request.method != "POST" or request.url.path != "/a2a/jsonrpc":
+                return await call_next(request)
+
+            raw_body = await request.body()
+            rewritten_body, original_method, rewritten_method = rewrite_jsonrpc_method_aliases(
+                raw_body
+            )
+            if original_method and rewritten_method and original_method != rewritten_method:
+                logger.info(
+                    "A2A method alias %s -> %s",
+                    original_method,
+                    rewritten_method,
+                )
+
+            async def receive():
+                return {
+                    "type": "http.request",
+                    "body": rewritten_body,
+                    "more_body": False,
+                }
+
+            request._receive = receive
+            return await call_next(request)
+
     timeout = int(os.environ.get("HERMES_A2A_TIMEOUT", "120"))
     agent_card = _build_agent_card(port, host)
     executor = HermesA2AAgentExecutor(timeout=timeout)
@@ -1059,6 +1088,7 @@ async def main(port: int, host: str, token: Optional[str]):
     fastapi_app: FastAPI = a2a_app.build(rpc_url="/a2a/jsonrpc")
     fastapi_app.title = "Hermes A2A Server"
     fastapi_app.description = "Hermes Agent as an A2A Server"
+    fastapi_app.add_middleware(JsonRpcMethodCompatMiddleware)
     fastapi_app.add_middleware(TimingMiddleware)
     fastapi_app.add_middleware(BearerAuthMiddleware)
     if audit_logger:

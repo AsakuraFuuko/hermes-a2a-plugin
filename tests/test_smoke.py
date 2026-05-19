@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import tempfile
 import sys
 from pathlib import Path
 
@@ -24,6 +25,7 @@ def test_runtime_timeout_helpers():
     assert mod._outbound_poll_interval_seconds() > 0
     assert mod._is_terminal_task_state("completed") is True
     assert mod._is_terminal_task_state("working") is False
+    assert mod._database_path().name == "a2a.sqlite3"
 
 
 def test_collect_task_result_prefers_artifact_text():
@@ -231,3 +233,72 @@ def test_push_notification_tool_payloads():
     )
     assert getattr(built, "task_id", "") == "task-1"
     assert getattr(getattr(built, "authentication", None), "scheme", "") == "bearer"
+
+
+def test_persistent_storage_backend_and_recovery():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = Path(tmpdir) / "a2a.sqlite3"
+        original_load_config = mod._load_config
+        original_state = dict(mod._STATE)
+        mod._STATE.clear()
+
+        def fake_load_config():
+            return {
+                "runtime": {
+                    "persistence_enabled": True,
+                    "database_path": str(db_path),
+                    "recover_incomplete_tasks_as_failed": True,
+                },
+                "server": {"host": "127.0.0.1", "port": 18802, "public_host": "127.0.0.1"},
+            }
+
+        mod._load_config = fake_load_config
+
+        try:
+            task_store, push_store = mod._run_sync_or_async(mod._ensure_persistent_backend_async)
+            assert task_store is not None
+            assert push_store is not None
+            assert db_path.parent.exists()
+
+            from a2a.server.context import ServerCallContext
+
+            if mod._PROTOBUF_SDK:
+                task = mod.Task(
+                    id="recover-task-1",
+                    context_id="recover-ctx-1",
+                    status=mod.TaskStatus(state=mod.TaskState.TASK_STATE_WORKING),
+                )
+            else:
+                task = mod.Task(
+                    id="recover-task-1",
+                    context_id="recover-ctx-1",
+                    status=mod.TaskStatus(state=mod.TaskState.working),
+                )
+
+            context = ServerCallContext()
+            mod._run_sync_or_async(lambda: task_store.save(task, context))
+            with mod._STATE_LOCK:
+                if "persistent_backend" in mod._STATE:
+                    mod._STATE["persistent_backend"]["recovered"] = False
+            recovered = mod.initialize_runtime_storage(recover=True)
+            assert recovered == 1
+
+            saved = mod._run_sync_or_async(lambda: task_store.get("recover-task-1", context))
+            assert saved is not None
+            state = mod._task_status_state(saved)
+            assert mod._task_state_name(state) in {
+                "failed",
+                str(getattr(mod.TaskState, "TASK_STATE_FAILED", "")),
+            }
+        finally:
+            mod._load_config = original_load_config
+            mod._run_sync_or_async(mod._dispose_persistent_backend_async)
+            mod._STATE.clear()
+            mod._STATE.update(original_state)

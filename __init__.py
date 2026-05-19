@@ -8,17 +8,20 @@ import os
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 import httpx
 from google.protobuf import json_format
+from google.protobuf.timestamp_pb2 import Timestamp
 from starlette.applications import Starlette
 from starlette.routing import BaseRoute
 
 from a2a.client import A2ACardResolver, ClientConfig, ClientFactory
 from a2a.server.agent_execution.agent_executor import AgentExecutor
 from a2a.server.agent_execution.context import RequestContext
+from a2a.server.context import ServerCallContext
 from a2a.server.events.event_queue import EventQueue
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.tasks import BasePushNotificationSender, InMemoryPushNotificationConfigStore
@@ -69,6 +72,20 @@ try:
     from a2a.types.a2a_pb2 import SendMessageConfiguration
 except ImportError:
     SendMessageConfiguration = None  # type: ignore[assignment]
+
+try:
+    from sqlalchemy.ext.asyncio import create_async_engine
+except ImportError:
+    create_async_engine = None  # type: ignore[assignment]
+
+try:
+    from a2a.server.tasks.database_push_notification_config_store import (
+        DatabasePushNotificationConfigStore,
+    )
+    from a2a.server.tasks.database_task_store import DatabaseTaskStore
+except ImportError:
+    DatabasePushNotificationConfigStore = None  # type: ignore[assignment]
+    DatabaseTaskStore = None  # type: ignore[assignment]
 from gateway.config import PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from hermes_constants import get_hermes_home
@@ -202,6 +219,48 @@ def _outbound_poll_interval_seconds() -> float:
     return 2.0
 
 
+def _persistence_enabled() -> bool:
+    runtime = _load_config().get("runtime")
+    if not isinstance(runtime, dict):
+        return True
+    raw = runtime.get("persistence_enabled", True)
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _recover_incomplete_tasks_as_failed() -> bool:
+    runtime = _load_config().get("runtime")
+    if not isinstance(runtime, dict):
+        return True
+    raw = runtime.get("recover_incomplete_tasks_as_failed", True)
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _database_path() -> Path:
+    runtime = _load_config().get("runtime")
+    if isinstance(runtime, dict):
+        raw = str(runtime.get("database_path") or "").strip()
+        if raw:
+            return Path(raw).expanduser()
+    return get_hermes_home() / "plugins" / "hermes_a2a" / "data" / "a2a.sqlite3"
+
+
+def _database_url() -> str:
+    path = _database_path().resolve()
+    return f"sqlite+aiosqlite:///{path}"
+
+
+def _persistence_available() -> bool:
+    return (
+        create_async_engine is not None
+        and DatabaseTaskStore is not None
+        and DatabasePushNotificationConfigStore is not None
+    )
+
+
 def _task_state_name(value: Any) -> str:
     if value is None:
         return ""
@@ -225,6 +284,149 @@ def _is_terminal_task_state(value: Any) -> bool:
         str(getattr(TaskState, "TASK_STATE_CANCELED", "")),
         str(getattr(TaskState, "TASK_STATE_REJECTED", "")),
     }
+
+
+async def _dispose_persistent_backend_async() -> None:
+    backend = _STATE.get("persistent_backend")
+    if not backend:
+        return
+    engine = backend.get("engine")
+    if engine is not None:
+        with contextlib.suppress(Exception):
+            await engine.dispose()
+    with _STATE_LOCK:
+        _STATE.pop("persistent_backend", None)
+
+
+async def _ensure_persistent_backend_async() -> tuple[Any, Any]:
+    if not _persistence_enabled() or not _persistence_available():
+        return InMemoryTaskStore(), InMemoryPushNotificationConfigStore()
+
+    db_url = _database_url()
+    cached = _STATE.get("persistent_backend")
+    if cached and cached.get("db_url") == db_url:
+        return cached["task_store"], cached["push_config_store"]
+
+    path = _database_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    engine = create_async_engine(db_url)
+    task_store = DatabaseTaskStore(
+        engine=engine,
+    )
+    push_config_store = DatabasePushNotificationConfigStore(
+        engine=engine,
+    )
+    await task_store.initialize()
+    await push_config_store.initialize()
+    backend = {
+        "db_url": db_url,
+        "engine": engine,
+        "task_store": task_store,
+        "push_config_store": push_config_store,
+        "recovered": False,
+    }
+    with _STATE_LOCK:
+        previous = _STATE.get("persistent_backend")
+        _STATE["persistent_backend"] = backend
+    if previous and previous.get("engine") is not None:
+        with contextlib.suppress(Exception):
+            await previous["engine"].dispose()
+    return task_store, push_config_store
+
+
+def _recovery_message(task_id: str, context_id: str) -> Message:
+    text = "Task marked failed after server restart before completion."
+    if _PROTOBUF_SDK:
+        return Message(
+            role=Role.ROLE_AGENT,
+            task_id=task_id,
+            context_id=context_id,
+            message_id=str(uuid.uuid4()),
+            parts=[Part(text=text)],
+        )
+    return Message(
+        role=Role.agent,
+        taskId=task_id,
+        contextId=context_id,
+        messageId=str(uuid.uuid4()),
+        parts=[Part(text=text)],
+    )
+
+
+def _mark_task_failed_after_restart(task: Any) -> None:
+    task_id = _task_identifier(task)
+    context_id = _task_context_id(task)
+    message = _recovery_message(task_id, context_id)
+    if _PROTOBUF_SDK:
+        task.status.state = TaskState.TASK_STATE_FAILED
+        task.status.message.CopyFrom(message)
+        ts = Timestamp()
+        ts.FromDatetime(datetime.now(timezone.utc))
+        task.status.timestamp.CopyFrom(ts)
+        return
+    task.status = TaskStatus(
+        state=TaskState.failed,
+        message=message,
+    )
+
+
+async def _recover_incomplete_tasks_async() -> int:
+    if not _persistence_enabled() or not _recover_incomplete_tasks_as_failed():
+        return 0
+    if not _persistence_available():
+        logger.warning("Persistent A2A storage requested but SQL backend is unavailable; skipping recovery")
+        return 0
+
+    cached = _STATE.get("persistent_backend")
+    if cached and cached.get("recovered"):
+        return 0
+
+    task_store, _push_config_store = await _ensure_persistent_backend_async()
+    context = ServerCallContext()
+    page_token = ""
+    recovered = 0
+    while True:
+        request = ListTasksRequest(page_size=200)
+        if page_token:
+            request.page_token = page_token
+        response = await task_store.list(request, context)
+        for task in getattr(response, "tasks", []) or []:
+            if _is_terminal_task_state(_task_status_state(task)):
+                continue
+            _mark_task_failed_after_restart(task)
+            await task_store.save(task, context)
+            recovered += 1
+        page_token = str(getattr(response, "next_page_token", "") or "")
+        if not page_token:
+            break
+
+    with _STATE_LOCK:
+        backend = _STATE.get("persistent_backend")
+        if backend is not None:
+            backend["recovered"] = True
+    return recovered
+
+
+def _get_storage_backend() -> tuple[Any, Any]:
+    if not _persistence_enabled():
+        return InMemoryTaskStore(), InMemoryPushNotificationConfigStore()
+    if not _persistence_available():
+        logger.warning("Persistent A2A storage requested but SQL backend is unavailable; falling back to in-memory stores")
+        return InMemoryTaskStore(), InMemoryPushNotificationConfigStore()
+    return _run_sync_or_async(_ensure_persistent_backend_async)
+
+
+def initialize_runtime_storage(recover: bool = True) -> int:
+    if not _persistence_enabled():
+        return 0
+    _run_sync_or_async(_ensure_persistent_backend_async)
+    if not recover:
+        return 0
+    try:
+        return int(_run_sync_or_async(_recover_incomplete_tasks_async) or 0)
+    except Exception:
+        logger.exception("Failed to recover persisted A2A tasks during startup")
+        return 0
 
 
 async def _can_reach_local_server(host: str, port: int) -> bool:
@@ -300,14 +502,14 @@ def _build_agent_card() -> AgentCard:
 
 def _build_request_handler(llm: Any | None = None) -> DefaultRequestHandler:
     executor = _HermesA2AExecutor(llm=llm)
-    push_config_store = InMemoryPushNotificationConfigStore()
+    task_store, push_config_store = _get_storage_backend()
     push_sender = BasePushNotificationSender(
         httpx.AsyncClient(timeout=_outbound_client_timeout_seconds()),
         push_config_store,
     )
     handler_kwargs = {
         "agent_executor": executor,
-        "task_store": InMemoryTaskStore(),
+        "task_store": task_store,
         "push_config_store": push_config_store,
         "push_sender": push_sender,
     }
@@ -790,6 +992,9 @@ class _HermesA2AAdapter(BasePlatformAdapter):
             return True
         if not _get_token():
             logger.info("A2A server starting without bearer token")
+        recovered = initialize_runtime_storage(recover=True)
+        if recovered:
+            logger.info("Recovered %s incomplete persisted A2A task(s) as failed", recovered)
         self._server_app = build_app(llm=self._ensure_llm())
         import uvicorn
         config = uvicorn.Config(
@@ -828,6 +1033,7 @@ class _HermesA2AAdapter(BasePlatformAdapter):
         self._server_task = None
         self._server = None
         self._server_app = None
+        await _dispose_persistent_backend_async()
         self._mark_disconnected()
 
     async def send(

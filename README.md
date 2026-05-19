@@ -33,6 +33,12 @@ The live suite covers:
 - callback `5xx` failure tolerance: task completion should still be observable via task APIs even if notification delivery fails
 - callback unreachable tolerance: task completion should still be observable via task APIs even if delivery cannot connect
 
+The plugin now defaults to persistent task and push-config storage under:
+
+- `/root/.hermes/plugins/hermes_a2a/data/a2a.sqlite3`
+
+On gateway restart, any persisted task that was still non-terminal is recovered as `TASK_STATE_FAILED` instead of disappearing.
+
 Optional endpoint overrides:
 
 - `HERMES_A2A_DEFAULT_ADDR`

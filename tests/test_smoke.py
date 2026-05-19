@@ -97,7 +97,7 @@ def test_register_and_build_app():
     mod.register(ctx)
 
     assert len(ctx.platforms) == 1
-    assert len(ctx.tools) == 10
+    assert len(ctx.tools) == 13
     assert len(ctx.commands) == 1
     assert len(ctx.skills) == 1
     card = mod._build_agent_card()
@@ -197,6 +197,140 @@ def test_subscribe_timeout_returns_failure():
     result = mod.subscribe_to_task({"agent_address": "http://127.0.0.1:18803", "task_id": "t1", "timeout": 0.01})
     assert '"success": false' in result
     assert 'timed out' in result
+
+
+def test_event_to_dict_normalizes_message_and_task():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    if mod._PROTOBUF_SDK:
+        message = mod.Message(
+            role=mod.Role.ROLE_USER,
+            message_id="m1",
+            parts=[mod.Part(text="hello")],
+        )
+        payload = mod._event_to_dict(message)
+        assert payload["type"] == "message"
+        assert payload["text"] == "hello"
+
+        task = mod.Task(
+            id="task-1",
+            context_id="ctx-1",
+            status=mod.TaskStatus(state=mod.TaskState.TASK_STATE_COMPLETED),
+        )
+        payload = mod._event_to_dict(task)
+        assert payload["type"] == "task"
+        assert payload["task_id"] == "task-1"
+
+
+def test_send_a2a_message_returns_identifiers():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class FakeClient:
+        async def send_message(self, request):
+            yield mod.Task(
+                id="task-send-1",
+                context_id="ctx-send-1",
+                status=mod.TaskStatus(state=mod.TaskState.TASK_STATE_SUBMITTED),
+            )
+
+        async def close(self):
+            return None
+
+    class FakeHttpxClient:
+        async def aclose(self):
+            return None
+
+    async def fake_build_outbound_client(agent_address, token):
+        return FakeHttpxClient(), FakeClient()
+
+    mod._build_outbound_client = fake_build_outbound_client
+    payload = mod.json.loads(
+        mod.send_a2a_message(
+            {
+                "agent_address": "http://127.0.0.1:18803",
+                "task_query": "hello",
+            }
+        )
+    )
+    assert payload["success"] is True
+    assert payload["task_id"] == "task-send-1"
+    assert payload["context_id"] == "ctx-send-1"
+    assert payload["message_id"]
+
+
+def test_call_a2a_agent_stream_returns_events_and_final_response():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    completed_task = mod.Task(
+        id="task-stream-1",
+        context_id="ctx-stream-1",
+        status=mod.TaskStatus(
+            state=mod.TaskState.TASK_STATE_COMPLETED,
+            message=mod.Message(
+                role=mod.Role.ROLE_AGENT,
+                message_id="m-agent-1",
+                parts=[mod.Part(text="Working...")],
+            ),
+        ),
+        artifacts=[mod.Artifact(parts=[mod.Part(text="STREAM_DONE")])],
+    )
+
+    class FakeClient:
+        async def send_message(self, request):
+            yield completed_task
+
+        async def close(self):
+            return None
+
+    class FakeHttpxClient:
+        async def aclose(self):
+            return None
+
+    async def fake_build_outbound_client(agent_address, token):
+        return FakeHttpxClient(), FakeClient()
+
+    mod._build_outbound_client = fake_build_outbound_client
+    payload = mod.json.loads(
+        mod.call_a2a_agent_stream(
+            {
+                "agent_address": "http://127.0.0.1:18803",
+                "task_query": "hello",
+            }
+        )
+    )
+    assert payload["success"] is True
+    assert payload["task_id"] == "task-stream-1"
+    assert payload["final_response"] == "STREAM_DONE"
+    assert payload["events"]
+    assert payload["events"][0]["type"] == "task"
+
+
+def test_get_extended_agent_card_requires_target():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    payload = mod.json.loads(mod.get_extended_agent_card({}))
+    assert payload["success"] is False
+    assert "agent_address" in payload["error"]
 
 
 def test_drain_handler_runtime_cleans_v2_active_tasks_and_background_tasks():

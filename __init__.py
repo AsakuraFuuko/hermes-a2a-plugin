@@ -1077,21 +1077,27 @@ def _collect_client_event_text(event: Any) -> list[str]:
 
     has_field = getattr(event, "HasField", None)
     if callable(has_field):
-        if event.HasField("message"):
-            return _extract_message_text(event.message)
-        if event.HasField("task"):
-            for artifact in getattr(event.task, "artifacts", []) or []:
-                texts.extend(_extract_artifact_text(artifact))
-            status_message = getattr(getattr(event.task, "status", None), "message", None)
-            texts.extend(_extract_message_text(status_message))
-            return texts
-        if event.HasField("artifact_update"):
-            texts.extend(_extract_artifact_text(event.artifact_update.artifact))
-            return texts
-        if event.HasField("status_update"):
-            status_message = getattr(getattr(event.status_update, "status", None), "message", None)
-            texts.extend(_extract_message_text(status_message))
-            return texts
+        for field_name in ("message", "task", "artifact_update", "status_update"):
+            try:
+                if not event.HasField(field_name):
+                    continue
+            except Exception:
+                continue
+            if field_name == "message":
+                return _extract_message_text(event.message)
+            if field_name == "task":
+                for artifact in getattr(event.task, "artifacts", []) or []:
+                    texts.extend(_extract_artifact_text(artifact))
+                status_message = getattr(getattr(event.task, "status", None), "message", None)
+                texts.extend(_extract_message_text(status_message))
+                return texts
+            if field_name == "artifact_update":
+                texts.extend(_extract_artifact_text(event.artifact_update.artifact))
+                return texts
+            if field_name == "status_update":
+                status_message = getattr(getattr(event.status_update, "status", None), "message", None)
+                texts.extend(_extract_message_text(status_message))
+                return texts
 
     if isinstance(event, tuple) and len(event) == 2:
         task, update = event
@@ -1173,6 +1179,24 @@ def _collect_task_result_text(task: Any) -> list[str]:
     return [text for text in texts if text]
 
 
+def _card_to_dict(card: Any) -> dict[str, Any]:
+    if card is None:
+        return {}
+    if hasattr(card, "SerializeToString") and hasattr(card, "DESCRIPTOR"):
+        try:
+            return json_format.MessageToDict(card, preserving_proto_field_name=True)
+        except Exception:
+            pass
+    if hasattr(card, "model_dump"):
+        try:
+            dumped = card.model_dump(by_alias=True)
+            if isinstance(dumped, dict):
+                return dumped
+        except Exception:
+            pass
+    return {}
+
+
 def _task_to_dict(task: Any) -> dict[str, Any]:
     if task is None:
         return {}
@@ -1198,6 +1222,109 @@ def _task_to_dict(task: Any) -> dict[str, Any]:
         "artifact_texts": _collect_task_result_text(task),
         "history_texts": _task_history_text(task),
     }
+
+
+def _event_kind(event: Any) -> str:
+    if event is None:
+        return "unknown"
+    if isinstance(event, Message):
+        return "message"
+    has_field = getattr(event, "HasField", None)
+    if callable(has_field):
+        for name, kind in (
+            ("message", "message"),
+            ("task", "task"),
+            ("status_update", "status"),
+            ("artifact_update", "artifact"),
+        ):
+            try:
+                if event.HasField(name):
+                    return kind
+            except Exception:
+                pass
+    if isinstance(event, tuple) and len(event) == 2:
+        _task, update = event
+        if getattr(update, "artifact", None) is not None:
+            return "artifact"
+        if getattr(update, "status", None) is not None:
+            return "status"
+        if _extract_task_from_event(event) is not None:
+            return "task"
+    if _extract_task_from_event(event) is not None:
+        return "task"
+    return "unknown"
+
+
+def _event_raw_kind(event: Any) -> str:
+    if event is None:
+        return "None"
+    if isinstance(event, tuple):
+        return "tuple"
+    return type(event).__name__
+
+
+def _event_to_dict(event: Any) -> dict[str, Any]:
+    task = _extract_task_from_event(event)
+    texts = [text for text in _collect_client_event_text(event) if text]
+    payload: dict[str, Any] = {
+        "type": _event_kind(event),
+        "raw_kind": _event_raw_kind(event),
+        "text": "\n".join(dict.fromkeys(texts)).strip(),
+        "texts": texts,
+        "task_id": _task_identifier(task),
+        "context_id": _task_context_id(task),
+    }
+    if task is not None:
+        payload["task"] = _task_to_dict(task)
+    return payload
+
+
+def _message_identifier(message: Any) -> str:
+    if message is None:
+        return ""
+    return str(
+        getattr(message, "message_id", "") or getattr(message, "messageId", "") or ""
+    ).strip()
+
+
+def _build_send_message_request(task_query: str) -> tuple[Any, str]:
+    if _PROTOBUF_SDK:
+        from a2a.types.a2a_pb2 import SendMessageRequest
+
+        message = Message(
+            role=Role.ROLE_USER,
+            message_id=str(uuid.uuid4()),
+            parts=[Part(text=task_query)],
+        )
+        configuration = SendMessageConfiguration(return_immediately=True)
+        return SendMessageRequest(message=message, configuration=configuration), _message_identifier(message)
+
+    message = Message(
+        role=Role.user,
+        messageId=str(uuid.uuid4()),
+        parts=[Part(text=task_query)],
+    )
+    return message, _message_identifier(message)
+
+
+async def _resolve_terminal_task_from_send_event(
+    client: Any,
+    event_task: Any,
+    *,
+    deadline: float,
+    poll_interval: float,
+) -> Any:
+    if event_task is None:
+        return None
+    task_id = _task_identifier(event_task)
+    if task_id and not _is_terminal_task_state(_task_status_state(event_task)):
+        return await _poll_task_until_terminal(
+            client,
+            task_id,
+            deadline=deadline,
+            poll_interval=poll_interval,
+        )
+    return event_task
 
 
 def _list_tasks_response_to_dict(response: Any) -> dict[str, Any]:
@@ -1556,6 +1683,21 @@ def _register_tooldiscover(ctx) -> None:
         handler=discover_agent_card,
         description="Fetch an A2A agent card.",
     )
+    ctx.register_tool(
+        name="get_extended_agent_card",
+        toolset="a2a",
+        schema=_task_tool_schema(
+            "get_extended_agent_card",
+            "Fetch the protected extended A2A agent card.",
+            {
+                "peer_name": {"type": "string"},
+                "agent_address": {"type": "string"},
+                "token": {"type": "string"},
+            },
+        ),
+        handler=get_extended_agent_card,
+        description="Fetch a protected extended A2A agent card.",
+    )
 
 
 def _task_tool_schema(name: str, description: str, properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
@@ -1573,6 +1715,24 @@ def _task_tool_schema(name: str, description: str, properties: dict[str, Any], r
 
 
 def _register_task_tools(ctx) -> None:
+    ctx.register_tool(
+        name="send_a2a_message",
+        toolset="a2a",
+        schema=_task_tool_schema(
+            "send_a2a_message",
+            "Send a message to a remote A2A agent and return task identifiers immediately.",
+            {
+                "peer_name": {"type": "string"},
+                "agent_address": {"type": "string"},
+                "task_query": {"type": "string"},
+                "token": {"type": "string"},
+                "metadata": {"type": "object"},
+            },
+            ["task_query"],
+        ),
+        handler=send_a2a_message,
+        description="Send a remote A2A message and return task identifiers.",
+    )
     ctx.register_tool(
         name="get_task_status",
         toolset="a2a",
@@ -1629,6 +1789,24 @@ def _register_task_tools(ctx) -> None:
         ),
         handler=list_tasks,
         description="List remote A2A tasks.",
+    )
+    ctx.register_tool(
+        name="call_a2a_agent_stream",
+        toolset="a2a",
+        schema=_task_tool_schema(
+            "call_a2a_agent_stream",
+            "Send a message to a remote A2A agent and return collected stream events.",
+            {
+                "peer_name": {"type": "string"},
+                "agent_address": {"type": "string"},
+                "task_query": {"type": "string"},
+                "timeout": {"type": "number"},
+                "token": {"type": "string"},
+            },
+            ["task_query"],
+        ),
+        handler=call_a2a_agent_stream,
+        description="Call a remote A2A agent and return collected stream events.",
     )
     ctx.register_tool(
         name="subscribe_to_task",
@@ -1745,6 +1923,38 @@ def discover_agent_card(args: dict, **_: Any) -> str:
         return json.dumps({"success": True, "agent_card": data})
     except Exception as exc:
         return json.dumps({"success": False, "error": str(exc)})
+
+
+def get_extended_agent_card(args: dict, **_: Any) -> str:
+    agent_address, token, _peer_name = _resolve_task_target(args)
+    if not agent_address:
+        return _serialize_result({"success": False, "error": "agent_address (or peer_name) is required"})
+
+    async def _run() -> dict[str, Any]:
+        httpx_client, client = await _build_outbound_client(agent_address, token)
+        try:
+            if _PROTOBUF_SDK:
+                from a2a.types.a2a_pb2 import GetExtendedAgentCardRequest
+
+                card = await client.get_extended_agent_card(GetExtendedAgentCardRequest())
+            else:
+                card = await client.get_extended_agent_card({})
+            return {
+                "success": True,
+                "agent_address": agent_address,
+                "extended_agent_card": _card_to_dict(card),
+            }
+        finally:
+            close = getattr(client, "close", None)
+            if callable(close):
+                with contextlib.suppress(Exception):
+                    await close()
+            await httpx_client.aclose()
+
+    try:
+        return _serialize_result(_run_sync_or_async(_run))
+    except Exception as exc:
+        return _serialize_result({"success": False, "error": str(exc), "agent_address": agent_address})
 
 
 def _resolve_task_target(args: dict) -> tuple[str, str, str]:
@@ -2052,6 +2262,110 @@ def delete_task_push_notification_config(args: dict, **_: Any) -> str:
         return _serialize_result({"success": False, "error": str(exc), "agent_address": agent_address, "task_id": task_id, "id": config_id})
 
 
+def send_a2a_message(args: dict, **_: Any) -> str:
+    agent_address = str(args.get("agent_address") or "").strip()
+    peer_name = str(args.get("peer_name") or "").strip()
+    task_query = str(args.get("task_query") or "").strip()
+    if not agent_address:
+        agent_address = _resolve_peer_agent_address(peer_name)
+    if not agent_address:
+        return _serialize_result({"success": False, "error": "agent_address (or peer_name) is required"})
+    if not task_query:
+        return _serialize_result({"success": False, "error": "task_query is required"})
+    token = str(args.get("token") or "").strip() or _resolve_peer_token(peer_name) or str(os.getenv("A2A_DEFAULT_TOKEN", "")).strip()
+
+    async def _run() -> dict[str, Any]:
+        httpx_client, client = await _build_outbound_client(agent_address, token)
+        try:
+            request, message_id = _build_send_message_request(task_query)
+            async for event in client.send_message(request):
+                task = _extract_task_from_event(event)
+                task_id = _task_identifier(task)
+                if task_id:
+                    return {
+                        "success": True,
+                        "agent_address": agent_address,
+                        "task_id": task_id,
+                        "context_id": _task_context_id(task),
+                        "message_id": message_id,
+                        "task": _task_to_dict(task) if task is not None else {},
+                    }
+            raise RuntimeError("remote agent did not return a task id")
+        finally:
+            close = getattr(client, "close", None)
+            if callable(close):
+                with contextlib.suppress(Exception):
+                    await close()
+            await httpx_client.aclose()
+
+    try:
+        return _serialize_result(_run_sync_or_async(_run))
+    except Exception as exc:
+        return _serialize_result({"success": False, "error": str(exc), "agent_address": agent_address})
+
+
+def call_a2a_agent_stream(args: dict, **_: Any) -> str:
+    agent_address = str(args.get("agent_address") or "").strip()
+    peer_name = str(args.get("peer_name") or "").strip()
+    task_query = str(args.get("task_query") or "").strip()
+    if not agent_address:
+        agent_address = _resolve_peer_agent_address(peer_name)
+    if not agent_address:
+        return _serialize_result({"success": False, "error": "agent_address (or peer_name) is required"})
+    if not task_query:
+        return _serialize_result({"success": False, "error": "task_query is required"})
+    token = str(args.get("token") or "").strip() or _resolve_peer_token(peer_name) or str(os.getenv("A2A_DEFAULT_TOKEN", "")).strip()
+
+    async def _run() -> dict[str, Any]:
+        client_timeout = _coerce_positive_seconds(args.get("timeout")) or _outbound_client_timeout_seconds()
+        poll_interval = _outbound_poll_interval_seconds()
+        deadline = time.monotonic() + client_timeout
+        httpx_client, client = await _build_outbound_client(agent_address, token)
+        try:
+            request, _message_id = _build_send_message_request(task_query)
+            events: list[dict[str, Any]] = []
+            terminal_task: Any | None = None
+            task_id = ""
+
+            async for event in client.send_message(request):
+                events.append(_event_to_dict(event))
+                event_task = _extract_task_from_event(event)
+                if event_task is not None:
+                    task_id = _task_identifier(event_task) or task_id
+                    terminal_task = await _resolve_terminal_task_from_send_event(
+                        client,
+                        event_task,
+                        deadline=deadline,
+                        poll_interval=poll_interval,
+                    )
+
+            final_response = ""
+            if terminal_task is not None:
+                final_response = "\n".join(
+                    dict.fromkeys(text for text in _collect_task_result_text(terminal_task) if text)
+                ).strip()
+
+            return {
+                "success": True,
+                "agent_address": agent_address,
+                "task_id": task_id,
+                "events": events,
+                "final_response": final_response,
+                "task": _task_to_dict(terminal_task) if terminal_task is not None else {},
+            }
+        finally:
+            close = getattr(client, "close", None)
+            if callable(close):
+                with contextlib.suppress(Exception):
+                    await close()
+            await httpx_client.aclose()
+
+    try:
+        return _serialize_result(_run_sync_or_async(_run))
+    except Exception as exc:
+        return _serialize_result({"success": False, "error": str(exc), "agent_address": agent_address})
+
+
 def call_a2a_agent(args: dict, **_: Any) -> str:
     agent_address = str(args.get("agent_address") or "").strip()
     peer_name = str(args.get("peer_name") or "").strip()
@@ -2074,39 +2388,19 @@ def call_a2a_agent(args: dict, **_: Any) -> str:
         deadline = time.monotonic() + client_timeout
         httpx_client, client = await _build_outbound_client(agent_address, token)
         try:
-            if _PROTOBUF_SDK:
-                from a2a.types.a2a_pb2 import SendMessageRequest
-
-                message = Message(
-                    role=Role.ROLE_USER,
-                    message_id=str(uuid.uuid4()),
-                    parts=[Part(text=task_query)],
-                )
-                configuration = SendMessageConfiguration(return_immediately=True)
-                request = SendMessageRequest(message=message, configuration=configuration)
-            else:
-                message = Message(
-                    role=Role.user,
-                    messageId=str(uuid.uuid4()),
-                    parts=[Part(text=task_query)],
-                )
-                request = message
+            request, _message_id = _build_send_message_request(task_query)
             texts: list[str] = []
             terminal_task: Any | None = None
             async for event in client.send_message(request):
                 texts.extend(_collect_client_event_text(event))
                 event_task = _extract_task_from_event(event)
                 if event_task is not None:
-                    task_id = _task_identifier(event_task)
-                    if task_id and not _is_terminal_task_state(_task_status_state(event_task)):
-                        terminal_task = await _poll_task_until_terminal(
-                            client,
-                            task_id,
-                            deadline=deadline,
-                            poll_interval=poll_interval,
-                        )
-                    else:
-                        terminal_task = event_task
+                    terminal_task = await _resolve_terminal_task_from_send_event(
+                        client,
+                        event_task,
+                        deadline=deadline,
+                        poll_interval=poll_interval,
+                    )
             if terminal_task is not None:
                 texts = _collect_task_result_text(terminal_task) or texts
             return {

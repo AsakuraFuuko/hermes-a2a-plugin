@@ -6,7 +6,10 @@ kind: platform
 
 provides_tools:
   - discover_agent_card
+  - get_extended_agent_card
   - call_a2a_agent
+  - call_a2a_agent_stream
+  - send_a2a_message
   - get_task_status
   - cancel_task
   - list_tasks

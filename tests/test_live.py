@@ -299,6 +299,23 @@ def test_live_agent_card_is_anonymous_but_protected_endpoints_require_bearer():
     assert extended_card["securityRequirements"] == [{"schemes": {"bearerAuth": {"list": [""]}}}]
 
 
+def test_live_get_extended_agent_card_tool():
+    plugin = _load_plugin()
+
+    payload = _json_result(
+        plugin.get_extended_agent_card(
+            {
+                "agent_address": REMOTE_ADDR,
+                "token": A2A_TOKEN,
+            }
+        )
+    )
+    assert payload["success"] is True, payload
+    card = payload["extended_agent_card"]
+    assert card["capabilities"]["extended_agent_card"] is True or card["capabilities"]["extendedAgentCard"] is True
+    assert "bearerAuth" in card["security_schemes"] or "bearerAuth" in card["securitySchemes"]
+
+
 def test_live_task_tools_and_push_notification_crud():
     plugin = _load_plugin()
 
@@ -378,6 +395,36 @@ def test_live_task_tools_and_push_notification_crud():
     assert delete_payload["deleted"] is True, delete_payload
 
 
+def test_live_send_a2a_message_returns_task_identifiers():
+    plugin = _load_plugin()
+
+    payload = _json_result(
+        plugin.send_a2a_message(
+            {
+                "agent_address": REMOTE_ADDR,
+                "task_query": "Respond with only SEND_ACK",
+                "token": A2A_TOKEN,
+            }
+        )
+    )
+    assert payload["success"] is True, payload
+    assert payload["task_id"], payload
+    assert payload["context_id"], payload
+    assert payload["message_id"], payload
+
+    status_payload = _json_result(
+        plugin.get_task_status(
+            {
+                "agent_address": REMOTE_ADDR,
+                "task_id": payload["task_id"],
+                "token": A2A_TOKEN,
+            }
+        )
+    )
+    assert status_payload["success"] is True, status_payload
+    assert status_payload["task"]["id"] == payload["task_id"], status_payload
+
+
 def test_live_subscribe_to_task_streams_events():
     plugin = _load_plugin()
 
@@ -417,6 +464,25 @@ def test_live_call_a2a_agent_returns_final_text():
     assert payload["success"] is True, payload
     assert payload["agent_address"] == REMOTE_ADDR, payload
     assert "CALL_ACK" in payload["response"], payload
+
+
+def test_live_call_a2a_agent_stream_returns_events():
+    plugin = _load_plugin()
+
+    payload = _json_result(
+        plugin.call_a2a_agent_stream(
+            {
+                "agent_address": REMOTE_ADDR,
+                "task_query": "Respond with only STREAM_ACK",
+                "token": A2A_TOKEN,
+            }
+        )
+    )
+    assert payload["success"] is True, payload
+    assert payload["task_id"], payload
+    assert payload["events"], payload
+    assert any("Working..." in (event.get("text") or "") for event in payload["events"]), payload
+    assert "STREAM_ACK" in payload["final_response"], payload
 
 
 def test_live_push_notification_callback_receives_artifact_update():

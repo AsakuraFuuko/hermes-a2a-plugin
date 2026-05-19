@@ -22,6 +22,14 @@ Run the opt-in live regression tests:
 HERMES_A2A_LIVE_TESTS=1 /root/.hermes/hermes-agent/venv/bin/pytest -q tests/test_live.py
 ```
 
+The live suite covers:
+
+- agent card reachability and `pushNotifications=true`
+- real task creation and task tools
+- `subscribe_to_task` event streaming
+- `call_a2a_agent` end-to-end response polling
+- real push notification callback delivery to a local HTTP endpoint
+
 Optional endpoint overrides:
 
 - `HERMES_A2A_DEFAULT_ADDR`
@@ -31,3 +39,4 @@ Optional endpoint overrides:
 
 - `Push notifications are not supported by the agent`: the remote card does not expose `pushNotifications=true`, or the server was started without push notification support wired into the request handler.
 - `Task not found`: the task id usually came from an older gateway process or a different target gateway.
+- callback not received: verify the callback URL is reachable from the target gateway process and that `subscribe_to_task` or another task-producing flow actually emitted task events after the config was created.

@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import contextlib
+import http.server
 import importlib.util
 import json
 import os
+import socketserver
 import sys
+import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -35,6 +39,61 @@ def _json_result(text: str) -> dict:
     data = json.loads(text)
     assert isinstance(data, dict), data
     return data
+
+
+class _ReusableTCPServer(socketserver.TCPServer):
+    allow_reuse_address = True
+
+
+class _PushCallbackServer:
+    def __init__(self) -> None:
+        self._events: list[dict] = []
+        self._server = _ReusableTCPServer(("127.0.0.1", 0), self._build_handler())
+        self.url = f"http://127.0.0.1:{self._server.server_address[1]}/callback"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def _build_handler(self):
+        events = self._events
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+                events.append(
+                    {
+                        "path": self.path,
+                        "headers": dict(self.headers),
+                        "body": body.decode("utf-8", errors="replace"),
+                    }
+                )
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, fmt, *args):
+                return
+
+        return _Handler
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2)
+
+    @property
+    def events(self) -> list[dict]:
+        return list(self._events)
+
+    def wait_for_events(self, minimum: int, timeout: float = 5.0) -> list[dict]:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if len(self._events) >= minimum:
+                return list(self._events)
+            time.sleep(0.1)
+        return list(self._events)
 
 
 async def _create_remote_task(plugin, agent_address: str, task_query: str) -> str:
@@ -195,6 +254,53 @@ def test_live_call_a2a_agent_returns_final_text():
     assert payload["success"] is True, payload
     assert payload["agent_address"] == REMOTE_ADDR, payload
     assert "CALL_ACK" in payload["response"], payload
+
+
+def test_live_push_notification_callback_receives_artifact_update():
+    plugin = _load_plugin()
+
+    with _PushCallbackServer() as callback:
+        task_id = plugin._run_sync_or_async(
+            lambda: _create_remote_task(plugin, REMOTE_ADDR, "Respond with only PUSH_CALLBACK_ACK")
+        )
+        assert task_id, task_id
+
+        config_id = f"cfg-push-live-{uuid.uuid4().hex[:8]}"
+        create_payload = _json_result(
+            plugin.create_task_push_notification_config(
+                {
+                    "agent_address": REMOTE_ADDR,
+                    "task_id": task_id,
+                    "id": config_id,
+                    "url": callback.url,
+                    "push_token": "push-secret",
+                }
+            )
+        )
+        assert create_payload["success"] is True, create_payload
+
+        subscribe_payload = _json_result(
+            plugin.subscribe_to_task(
+                {
+                    "agent_address": REMOTE_ADDR,
+                    "task_id": task_id,
+                    "timeout": 5,
+                }
+            )
+        )
+        assert subscribe_payload["success"] is True, subscribe_payload
+
+        events = callback.wait_for_events(minimum=1, timeout=5)
+        assert events, events
+        assert any(
+            event["headers"].get("X-A2A-Notification-Token") == "push-secret"
+            for event in events
+        ), events
+        decoded = [json.loads(event["body"]) for event in events]
+        assert any("artifactUpdate" in event for event in decoded), decoded
+        assert any(
+            "PUSH_CALLBACK_ACK" in json.dumps(event, ensure_ascii=False) for event in decoded
+        ), decoded
 
 
 def test_live_agent_cards_are_reachable_over_http():

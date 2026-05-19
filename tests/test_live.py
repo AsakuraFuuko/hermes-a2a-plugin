@@ -50,14 +50,16 @@ class _ReusableTCPServer(socketserver.TCPServer):
 
 
 class _PushCallbackServer:
-    def __init__(self) -> None:
+    def __init__(self, status_code: int = 204) -> None:
         self._events: list[dict] = []
+        self._status_code = status_code
         self._server = _ReusableTCPServer(("127.0.0.1", 0), self._build_handler())
         self.url = f"http://127.0.0.1:{self._server.server_address[1]}/callback"
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
     def _build_handler(self):
         events = self._events
+        status_code = self._status_code
 
         class _Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
@@ -70,7 +72,7 @@ class _PushCallbackServer:
                         "body": body.decode("utf-8", errors="replace"),
                     }
                 )
-                self.send_response(204)
+                self.send_response(status_code)
                 self.end_headers()
 
             def log_message(self, fmt, *args):
@@ -407,6 +409,72 @@ def test_live_push_notification_callback_receives_artifact_update():
         assert any("artifactUpdate" in event for event in decoded), decoded
         assert any(
             "PUSH_CALLBACK_ACK" in json.dumps(event, ensure_ascii=False) for event in decoded
+        ), decoded
+
+
+def test_live_push_notification_callback_5xx_does_not_break_task():
+    plugin = _load_plugin()
+
+    with _PushCallbackServer(status_code=503) as callback:
+        task_id = plugin._run_sync_or_async(
+            lambda: _create_remote_task(plugin, REMOTE_ADDR, "Respond with only PUSH_5XX_ACK")
+        )
+        assert task_id, task_id
+
+        config_id = f"cfg-push-5xx-{uuid.uuid4().hex[:8]}"
+        create_payload = _json_result(
+            plugin.create_task_push_notification_config(
+                {
+                    "agent_address": REMOTE_ADDR,
+                    "task_id": task_id,
+                    "id": config_id,
+                    "url": callback.url,
+                    "push_token": "push-5xx-secret",
+                }
+            )
+        )
+        assert create_payload["success"] is True, create_payload
+
+        subscribe_payload = _json_result(
+            plugin.subscribe_to_task(
+                {
+                    "agent_address": REMOTE_ADDR,
+                    "task_id": task_id,
+                    "timeout": 5,
+                }
+            )
+        )
+        assert subscribe_payload["events"], subscribe_payload
+        if subscribe_payload["success"] is True:
+            assert "PUSH_5XX_ACK" in subscribe_payload["events"], subscribe_payload
+        else:
+            assert "timed out" in str(subscribe_payload.get("error", "")).lower(), subscribe_payload
+
+        status_payload = _json_result(
+            plugin.get_task_status(
+                {
+                    "agent_address": REMOTE_ADDR,
+                    "task_id": task_id,
+                }
+            )
+        )
+        assert status_payload["success"] is True, status_payload
+        assert status_payload["task"]["id"] == task_id, status_payload
+        assert (
+            status_payload["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+        ), status_payload
+        assert "PUSH_5XX_ACK" in json.dumps(status_payload, ensure_ascii=False), status_payload
+
+        events = callback.wait_for_events(minimum=1, timeout=5)
+        assert events, events
+        assert any(
+            event["headers"].get("X-A2A-Notification-Token") == "push-5xx-secret"
+            for event in events
+        ), events
+        decoded = [json.loads(event["body"]) for event in events]
+        assert any("artifactUpdate" in event for event in decoded), decoded
+        assert any(
+            "PUSH_5XX_ACK" in json.dumps(event, ensure_ascii=False) for event in decoded
         ), decoded
 
 

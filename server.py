@@ -42,7 +42,7 @@ from core.config import load_config as load_a2a_config
 from core.runtime import resolve_runtime_settings, summarize_runtime_for_health
 from core.audit_middleware import A2AAuditMiddleware
 from core.server_card import build_agent_card_spec
-from core.protocol_compat import rewrite_jsonrpc_method_aliases
+from core.protocol_compat import rewrite_jsonrpc_method_aliases, wrap_latest_jsonrpc_result
 
 # Import resilience modules
 from resilience.health_check import (
@@ -1043,7 +1043,7 @@ async def main(port: int, host: str, token: Optional[str]):
             return await call_next(request)
 
     class JsonRpcMethodCompatMiddleware(BaseHTTPMiddleware):
-        """Rewrite latest-spec JSON-RPC method aliases to the local SDK's method names."""
+        """Bridge latest-spec JSON-RPC method names and sync response envelopes."""
 
         async def dispatch(self, request: Request, call_next):
             if request.method != "POST" or request.url.path != "/a2a/jsonrpc":
@@ -1068,7 +1068,37 @@ async def main(port: int, host: str, token: Optional[str]):
                 }
 
             request._receive = receive
-            return await call_next(request)
+            response = await call_next(request)
+
+            if (
+                not original_method
+                or original_method == rewritten_method
+                or getattr(response, "status_code", 0) != 200
+                or "application/json" not in str(response.headers.get("content-type", "")).lower()
+            ):
+                return response
+
+            body = b""
+            async for chunk in response.body_iterator:
+                body += chunk
+
+            try:
+                payload = json.loads(body.decode("utf-8"))
+                wrapped = wrap_latest_jsonrpc_result(payload, original_method)
+                body = json.dumps(wrapped, separators=(",", ":")).encode("utf-8")
+            except Exception as e:
+                logger.debug("A2A response compat wrapping skipped: %s", e)
+
+            from starlette.responses import Response
+
+            headers = dict(response.headers)
+            headers["content-length"] = str(len(body))
+            return Response(
+                content=body,
+                status_code=response.status_code,
+                headers=headers,
+                media_type=response.media_type,
+            )
 
     timeout = int(os.environ.get("HERMES_A2A_TIMEOUT", "120"))
     agent_card = _build_agent_card(port, host)

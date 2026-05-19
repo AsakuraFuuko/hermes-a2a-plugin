@@ -20,6 +20,10 @@ LATEST_TO_LEGACY_JSONRPC_METHODS: dict[str, str] = {
     "GetExtendedAgentCard": "agent/getAuthenticatedExtendedCard",
 }
 
+LEGACY_TO_LATEST_JSONRPC_METHODS: dict[str, str] = {
+    legacy: latest for latest, legacy in LATEST_TO_LEGACY_JSONRPC_METHODS.items()
+}
+
 
 def rewrite_jsonrpc_method_aliases(raw_body: bytes) -> tuple[bytes, str | None, str | None]:
     """Rewrite latest-spec JSON-RPC method names to legacy local SDK names."""
@@ -59,3 +63,67 @@ def annotate_audit_metadata(payload: dict[str, Any]) -> dict[str, Any]:
         if rewritten_method and rewritten_method != method:
             metadata["protocol_method_alias"] = rewritten_method
     return metadata
+
+
+def _looks_like_task(value: Any) -> bool:
+    return isinstance(value, dict) and (
+        value.get("kind") == "task"
+        or ("id" in value and "status" in value)
+        or "contextId" in value
+    )
+
+
+def _looks_like_message(value: Any) -> bool:
+    return isinstance(value, dict) and (
+        value.get("kind") == "message"
+        or ("role" in value and "parts" in value)
+    )
+
+
+def wrap_latest_jsonrpc_result(payload: dict[str, Any], original_method: str) -> dict[str, Any]:
+    """Wrap a legacy JSON-RPC success response into latest-spec shapes when needed."""
+    if not isinstance(payload, dict) or "error" in payload or "result" not in payload:
+        return payload
+
+    result = payload.get("result")
+    if not isinstance(result, (dict, list)):
+        return payload
+
+    latest_method = original_method
+    if latest_method == "SendMessage":
+        if isinstance(result, dict) and ("task" in result or "message" in result):
+            return payload
+        if _looks_like_task(result):
+            payload = dict(payload)
+            payload["result"] = {"task": result}
+            return payload
+        if _looks_like_message(result):
+            payload = dict(payload)
+            payload["result"] = {"message": result}
+            return payload
+        return payload
+
+    if latest_method in {"GetTask", "CancelTask"}:
+        if isinstance(result, dict) and "task" in result:
+            return payload
+        if _looks_like_task(result):
+            payload = dict(payload)
+            payload["result"] = {"task": result}
+        return payload
+
+    if latest_method == "ListTasks":
+        if isinstance(result, dict) and "tasks" in result:
+            if "nextPageToken" not in result:
+                payload = dict(payload)
+                payload["result"] = {**result, "nextPageToken": ""}
+            return payload
+        if isinstance(result, list):
+            payload = dict(payload)
+            payload["result"] = {
+                "tasks": result,
+                "nextPageToken": "",
+            }
+            return payload
+        return payload
+
+    return payload

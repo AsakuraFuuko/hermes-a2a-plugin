@@ -6,7 +6,11 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
-from a2a.core.protocol_compat import annotate_audit_metadata, rewrite_jsonrpc_method_aliases
+from a2a.core.protocol_compat import (
+    annotate_audit_metadata,
+    rewrite_jsonrpc_method_aliases,
+    wrap_latest_jsonrpc_result,
+)
 
 
 def test_rewrite_jsonrpc_method_aliases_keeps_legacy_method():
@@ -42,3 +46,35 @@ def test_annotate_audit_metadata_marks_alias_mapping():
     metadata = annotate_audit_metadata({"method": "SendMessage"})
 
     assert metadata["protocol_method_alias"] == "message/send"
+
+
+def test_wrap_latest_jsonrpc_result_wraps_send_message_task():
+    payload = {
+        "jsonrpc": "2.0",
+        "id": "1",
+        "result": {
+            "id": "task-1",
+            "kind": "task",
+            "status": {"state": "completed"},
+        },
+    }
+
+    wrapped = wrap_latest_jsonrpc_result(payload, "SendMessage")
+
+    assert wrapped["result"]["task"]["id"] == "task-1"
+
+
+def test_wrap_latest_jsonrpc_result_wraps_list_tasks():
+    payload = {
+        "jsonrpc": "2.0",
+        "id": "1",
+        "result": [
+            {"id": "task-1"},
+            {"id": "task-2"},
+        ],
+    }
+
+    wrapped = wrap_latest_jsonrpc_result(payload, "ListTasks")
+
+    assert wrapped["result"]["tasks"][0]["id"] == "task-1"
+    assert wrapped["result"]["nextPageToken"] == ""

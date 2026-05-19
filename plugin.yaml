@@ -11,6 +11,10 @@ provides_tools:
   - cancel_task
   - list_tasks
   - subscribe_to_task
+  - create_task_push_notification_config
+  - get_task_push_notification_config
+  - list_task_push_notification_configs
+  - delete_task_push_notification_config
 
 provides_commands:
   - a2a

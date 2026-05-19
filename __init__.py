@@ -21,6 +21,7 @@ from a2a.server.agent_execution.agent_executor import AgentExecutor
 from a2a.server.agent_execution.context import RequestContext
 from a2a.server.events.event_queue import EventQueue
 from a2a.server.request_handlers import DefaultRequestHandler
+from a2a.server.tasks import BasePushNotificationSender, InMemoryPushNotificationConfigStore
 from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
 from a2a.server.tasks.task_updater import TaskUpdater
 
@@ -47,14 +48,19 @@ from a2a.types import (
     AgentCard,
     AgentInterface,
     AgentSkill,
+    AuthenticationInfo,
     CancelTaskRequest,
+    DeleteTaskPushNotificationConfigRequest,
+    GetTaskPushNotificationConfigRequest,
     GetTaskRequest,
     Message,
     ListTasksRequest,
+    ListTaskPushNotificationConfigsRequest,
     Part,
     Role,
     SubscribeToTaskRequest,
     Task,
+    TaskPushNotificationConfig,
     TaskState,
     TaskStatus,
 )
@@ -244,7 +250,7 @@ def _build_agent_card() -> AgentCard:
             version="1.0.0",
         )
         card.capabilities.streaming = True
-        card.capabilities.push_notifications = False
+        card.capabilities.push_notifications = True
         card.default_input_modes.append("text")
         card.default_output_modes.extend(["text", "task-status"])
         card.supported_interfaces.add(
@@ -272,7 +278,7 @@ def _build_agent_card() -> AgentCard:
         url=f"{base_url}/.well-known/agent-card.json",
         protocol_version="1.0.0",
         preferred_transport=_TRANSPORT_JSONRPC,
-        capabilities=AgentCapabilities(streaming=True, push_notifications=False),
+        capabilities=AgentCapabilities(streaming=True, push_notifications=True),
         default_input_modes=["text"],
         default_output_modes=["text", "task-status"],
         skills=[
@@ -294,9 +300,16 @@ def _build_agent_card() -> AgentCard:
 
 def _build_request_handler(llm: Any | None = None) -> DefaultRequestHandler:
     executor = _HermesA2AExecutor(llm=llm)
+    push_config_store = InMemoryPushNotificationConfigStore()
+    push_sender = BasePushNotificationSender(
+        httpx.AsyncClient(timeout=_outbound_client_timeout_seconds()),
+        push_config_store,
+    )
     handler_kwargs = {
         "agent_executor": executor,
         "task_store": InMemoryTaskStore(),
+        "push_config_store": push_config_store,
+        "push_sender": push_sender,
     }
     if _PROTOBUF_SDK:
         handler_kwargs["agent_card"] = _build_agent_card()
@@ -523,6 +536,50 @@ def _list_tasks_response_to_dict(response: Any) -> dict[str, Any]:
         "next_page_token": str(getattr(response, "next_page_token", "") or ""),
         "page_size": int(getattr(response, "page_size", 0) or 0),
         "total_size": int(getattr(response, "total_size", 0) or 0),
+    }
+
+
+def _push_notification_config_to_dict(config: Any) -> dict[str, Any]:
+    if config is None:
+        return {}
+    if hasattr(config, "SerializeToString") and hasattr(config, "DESCRIPTOR"):
+        try:
+            return json_format.MessageToDict(config, preserving_proto_field_name=True)
+        except Exception:
+            pass
+    if hasattr(config, "model_dump"):
+        try:
+            dumped = config.model_dump(by_alias=True)
+            if isinstance(dumped, dict):
+                return dumped
+        except Exception:
+            pass
+    authentication = getattr(config, "authentication", None)
+    return {
+        "tenant": str(getattr(config, "tenant", "") or ""),
+        "id": str(getattr(config, "id", "") or ""),
+        "task_id": str(getattr(config, "task_id", "") or ""),
+        "url": str(getattr(config, "url", "") or ""),
+        "token": str(getattr(config, "token", "") or ""),
+        "authentication": {
+            "scheme": str(getattr(authentication, "scheme", "") or ""),
+            "credentials": str(getattr(authentication, "credentials", "") or ""),
+        },
+    }
+
+
+def _list_push_notification_configs_response_to_dict(response: Any) -> dict[str, Any]:
+    if response is None:
+        return {"configs": []}
+    if hasattr(response, "SerializeToString") and hasattr(response, "DESCRIPTOR"):
+        try:
+            return json_format.MessageToDict(response, preserving_proto_field_name=True)
+        except Exception:
+            pass
+    configs = getattr(response, "configs", []) or []
+    return {
+        "configs": [_push_notification_config_to_dict(config) for config in configs],
+        "next_page_token": str(getattr(response, "next_page_token", "") or ""),
     }
 
 
@@ -834,6 +891,7 @@ def _register_task_tools(ctx) -> None:
                 "peer_name": {"type": "string"},
                 "agent_address": {"type": "string"},
                 "task_id": {"type": "string"},
+                "timeout": {"type": "number"},
                 "token": {"type": "string"},
             },
             ["task_id"],
@@ -897,6 +955,92 @@ def _register_task_tools(ctx) -> None:
         handler=subscribe_to_task,
         description="Subscribe to remote A2A task updates.",
     )
+    ctx.register_tool(
+        name="create_task_push_notification_config",
+        toolset="a2a",
+        schema=_task_tool_schema(
+            "create_task_push_notification_config",
+            "Create a push notification config for a remote A2A task.",
+            {
+                "peer_name": {"type": "string"},
+                "agent_address": {"type": "string"},
+                "tenant": {"type": "string"},
+                "task_id": {"type": "string"},
+                "id": {"type": "string"},
+                "url": {"type": "string"},
+                "push_token": {"type": "string"},
+                "authentication": {
+                    "type": "object",
+                    "properties": {
+                        "scheme": {"type": "string"},
+                        "credentials": {"type": "string"},
+                    },
+                },
+                "token": {"type": "string"},
+            },
+            ["task_id", "url"],
+        ),
+        handler=create_task_push_notification_config,
+        description="Create a remote A2A push notification config.",
+    )
+    ctx.register_tool(
+        name="get_task_push_notification_config",
+        toolset="a2a",
+        schema=_task_tool_schema(
+            "get_task_push_notification_config",
+            "Fetch a push notification config for a remote A2A task.",
+            {
+                "peer_name": {"type": "string"},
+                "agent_address": {"type": "string"},
+                "tenant": {"type": "string"},
+                "task_id": {"type": "string"},
+                "id": {"type": "string"},
+                "token": {"type": "string"},
+            },
+            ["task_id", "id"],
+        ),
+        handler=get_task_push_notification_config,
+        description="Get a remote A2A push notification config.",
+    )
+    ctx.register_tool(
+        name="list_task_push_notification_configs",
+        toolset="a2a",
+        schema=_task_tool_schema(
+            "list_task_push_notification_configs",
+            "List push notification configs for a remote A2A task.",
+            {
+                "peer_name": {"type": "string"},
+                "agent_address": {"type": "string"},
+                "tenant": {"type": "string"},
+                "task_id": {"type": "string"},
+                "page_size": {"type": "integer"},
+                "page_token": {"type": "string"},
+                "token": {"type": "string"},
+            },
+            ["task_id"],
+        ),
+        handler=list_task_push_notification_configs,
+        description="List remote A2A push notification configs.",
+    )
+    ctx.register_tool(
+        name="delete_task_push_notification_config",
+        toolset="a2a",
+        schema=_task_tool_schema(
+            "delete_task_push_notification_config",
+            "Delete a push notification config for a remote A2A task.",
+            {
+                "peer_name": {"type": "string"},
+                "agent_address": {"type": "string"},
+                "tenant": {"type": "string"},
+                "task_id": {"type": "string"},
+                "id": {"type": "string"},
+                "token": {"type": "string"},
+            },
+            ["task_id", "id"],
+        ),
+        handler=delete_task_push_notification_config,
+        description="Delete a remote A2A push notification config.",
+    )
 
 
 def discover_agent_card(args: dict, **_: Any) -> str:
@@ -934,6 +1078,57 @@ def _coerce_timestamp_value(value: Any) -> Any:
         return datetime.fromisoformat(text)
     except Exception:
         return value
+
+
+def _coerce_positive_seconds(value: Any) -> float | None:
+    if value in (None, ""):
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    return seconds if seconds > 0 else None
+
+
+def _subscribe_timeout_seconds(args: dict[str, Any]) -> float:
+    timeout = _coerce_positive_seconds(args.get("timeout"))
+    if timeout is not None:
+        return timeout
+    return _outbound_client_timeout_seconds()
+
+
+def _coerce_authentication_info(value: Any) -> Any:
+    if value in (None, ""):
+        return None
+    if _PROTOBUF_SDK:
+        if isinstance(value, AuthenticationInfo):
+            return value
+        if isinstance(value, dict):
+            return AuthenticationInfo(
+                scheme=str(value.get("scheme", "") or ""),
+                credentials=str(value.get("credentials", "") or ""),
+            )
+    return value
+
+
+def _build_push_notification_config(args: dict[str, Any]) -> Any:
+    tenant = str(args.get("tenant") or "").strip()
+    task_id = str(args.get("task_id") or "").strip()
+    config_id = str(args.get("id") or "").strip()
+    url = str(args.get("url") or "").strip()
+    token = str(args.get("push_token") or args.get("token") or "").strip()
+    authentication = _coerce_authentication_info(args.get("authentication"))
+    payload: dict[str, Any] = {
+        "tenant": tenant,
+        "task_id": task_id,
+        "url": url,
+        "token": token,
+    }
+    if config_id:
+        payload["id"] = config_id
+    if authentication is not None:
+        payload["authentication"] = authentication
+    return TaskPushNotificationConfig(**payload) if _PROTOBUF_SDK else payload
 
 
 def get_task_status(args: dict, **_: Any) -> str:
@@ -1009,6 +1204,7 @@ def subscribe_to_task(args: dict, **_: Any) -> str:
     agent_address, token, _peer_name = _resolve_task_target(args)
     if not agent_address:
         return _serialize_result({"success": False, "error": "agent_address (or peer_name) is required"})
+    timeout_seconds = _subscribe_timeout_seconds(args)
 
     async def _run() -> dict[str, Any]:
         httpx_client, client = await _build_outbound_client(agent_address, token)
@@ -1016,11 +1212,29 @@ def subscribe_to_task(args: dict, **_: Any) -> str:
             request = SubscribeToTaskRequest(id=task_id)
             texts: list[str] = []
             latest_task: Any | None = None
-            async for event in client.subscribe(request):
-                texts.extend(_collect_client_event_text(event))
-                event_task = _extract_task_from_event(event)
-                if event_task is not None:
-                    latest_task = event_task
+
+            async def _collect() -> None:
+                nonlocal latest_task
+                async for event in client.subscribe(request):
+                    texts.extend(_collect_client_event_text(event))
+                    event_task = _extract_task_from_event(event)
+                    if event_task is not None:
+                        latest_task = event_task
+
+            try:
+                async with asyncio.timeout(timeout_seconds):
+                    await _collect()
+            except TimeoutError:
+                payload: dict[str, Any] = {
+                    "success": False,
+                    "agent_address": agent_address,
+                    "task_id": task_id,
+                    "events": texts,
+                    "error": f"subscribe_to_task timed out after {timeout_seconds:.3f}s",
+                }
+                if latest_task is not None:
+                    payload["task"] = _task_to_dict(latest_task)
+                return payload
             payload: dict[str, Any] = {
                 "success": True,
                 "agent_address": agent_address,
@@ -1041,6 +1255,109 @@ def subscribe_to_task(args: dict, **_: Any) -> str:
         return _serialize_result(_run_sync_or_async(_run))
     except Exception as exc:
         return _serialize_result({"success": False, "error": str(exc), "agent_address": agent_address, "task_id": task_id})
+
+
+def create_task_push_notification_config(args: dict, **_: Any) -> str:
+    task_id = str(args.get("task_id") or "").strip()
+    if not task_id:
+        return _serialize_result({"success": False, "error": "task_id is required"})
+    agent_address, token, _peer_name = _resolve_task_target(args)
+    if not agent_address:
+        return _serialize_result({"success": False, "error": "agent_address (or peer_name) is required"})
+    url = str(args.get("url") or "").strip()
+    if not url:
+        return _serialize_result({"success": False, "error": "url is required"})
+
+    async def _run() -> dict[str, Any]:
+        request = _build_push_notification_config(args | {"task_id": task_id})
+        response = await _call_task_method(agent_address, token, "create_task_push_notification_config", request)
+        return {"success": True, "agent_address": agent_address, "config": _push_notification_config_to_dict(response)}
+
+    try:
+        return _serialize_result(_run_sync_or_async(_run))
+    except Exception as exc:
+        return _serialize_result({"success": False, "error": str(exc), "agent_address": agent_address, "task_id": task_id})
+
+
+def get_task_push_notification_config(args: dict, **_: Any) -> str:
+    task_id = str(args.get("task_id") or "").strip()
+    config_id = str(args.get("id") or "").strip()
+    if not task_id:
+        return _serialize_result({"success": False, "error": "task_id is required"})
+    if not config_id:
+        return _serialize_result({"success": False, "error": "id is required"})
+    agent_address, token, _peer_name = _resolve_task_target(args)
+    if not agent_address:
+        return _serialize_result({"success": False, "error": "agent_address (or peer_name) is required"})
+    tenant = str(args.get("tenant") or "").strip()
+
+    async def _run() -> dict[str, Any]:
+        request = (
+            GetTaskPushNotificationConfigRequest(tenant=tenant, task_id=task_id, id=config_id)
+            if _PROTOBUF_SDK
+            else {"tenant": tenant, "task_id": task_id, "id": config_id}
+        )
+        response = await _call_task_method(agent_address, token, "get_task_push_notification_config", request)
+        return {"success": True, "agent_address": agent_address, "config": _push_notification_config_to_dict(response)}
+
+    try:
+        return _serialize_result(_run_sync_or_async(_run))
+    except Exception as exc:
+        return _serialize_result({"success": False, "error": str(exc), "agent_address": agent_address, "task_id": task_id, "id": config_id})
+
+
+def list_task_push_notification_configs(args: dict, **_: Any) -> str:
+    task_id = str(args.get("task_id") or "").strip()
+    if not task_id:
+        return _serialize_result({"success": False, "error": "task_id is required"})
+    agent_address, token, _peer_name = _resolve_task_target(args)
+    if not agent_address:
+        return _serialize_result({"success": False, "error": "agent_address (or peer_name) is required"})
+    kwargs: dict[str, Any] = {"task_id": task_id}
+    tenant = str(args.get("tenant") or "").strip()
+    if tenant:
+        kwargs["tenant"] = tenant
+    for key in ("page_size", "page_token"):
+        value = args.get(key)
+        if value not in (None, ""):
+            kwargs[key] = value
+
+    async def _run() -> dict[str, Any]:
+        request = ListTaskPushNotificationConfigsRequest(**kwargs) if _PROTOBUF_SDK else kwargs
+        response = await _call_task_method(agent_address, token, "list_task_push_notification_configs", request)
+        return {"success": True, "agent_address": agent_address, "configs": _list_push_notification_configs_response_to_dict(response)}
+
+    try:
+        return _serialize_result(_run_sync_or_async(_run))
+    except Exception as exc:
+        return _serialize_result({"success": False, "error": str(exc), "agent_address": agent_address, "task_id": task_id})
+
+
+def delete_task_push_notification_config(args: dict, **_: Any) -> str:
+    task_id = str(args.get("task_id") or "").strip()
+    config_id = str(args.get("id") or "").strip()
+    if not task_id:
+        return _serialize_result({"success": False, "error": "task_id is required"})
+    if not config_id:
+        return _serialize_result({"success": False, "error": "id is required"})
+    agent_address, token, _peer_name = _resolve_task_target(args)
+    if not agent_address:
+        return _serialize_result({"success": False, "error": "agent_address (or peer_name) is required"})
+    tenant = str(args.get("tenant") or "").strip()
+
+    async def _run() -> dict[str, Any]:
+        request = (
+            DeleteTaskPushNotificationConfigRequest(tenant=tenant, task_id=task_id, id=config_id)
+            if _PROTOBUF_SDK
+            else {"tenant": tenant, "task_id": task_id, "id": config_id}
+        )
+        await _call_task_method(agent_address, token, "delete_task_push_notification_config", request)
+        return {"success": True, "agent_address": agent_address, "task_id": task_id, "id": config_id, "deleted": True}
+
+    try:
+        return _serialize_result(_run_sync_or_async(_run))
+    except Exception as exc:
+        return _serialize_result({"success": False, "error": str(exc), "agent_address": agent_address, "task_id": task_id, "id": config_id})
 
 
 def call_a2a_agent(args: dict, **_: Any) -> str:
@@ -1183,8 +1500,12 @@ __all__ = [
     "call_a2a_agent",
     "cancel_task",
     "discover_agent_card",
+    "create_task_push_notification_config",
+    "delete_task_push_notification_config",
+    "get_task_push_notification_config",
     "get_task_status",
     "list_tasks",
+    "list_task_push_notification_configs",
     "register",
     "subscribe_to_task",
 ]

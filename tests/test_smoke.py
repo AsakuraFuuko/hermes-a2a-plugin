@@ -90,9 +90,10 @@ def test_register_and_build_app():
     mod.register(ctx)
 
     assert len(ctx.platforms) == 1
-    assert len(ctx.tools) == 6
+    assert len(ctx.tools) == 10
     assert len(ctx.commands) == 1
     assert len(ctx.skills) == 1
+    assert mod._build_agent_card().capabilities.push_notifications is True
     assert mod.build_app() is not None
 
 
@@ -113,6 +114,19 @@ def test_task_tools_return_json():
 
     assert mod._task_to_dict(FakeTask())["id"] == "t1"
     assert mod._list_tasks_response_to_dict(type("Resp", (), {"tasks": [FakeTask()], "next_page_token": "", "page_size": 1, "total_size": 1})())["total_size"] == 1
+
+def test_subscribe_timeout_config_helper():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    assert mod._subscribe_timeout_seconds({"timeout": 1.5}) == 1.5
+    assert mod._subscribe_timeout_seconds({"timeout": "2"}) == 2.0
+    assert mod._subscribe_timeout_seconds({"timeout": 0}) > 0
+
 
 
 def test_adapter_reuses_existing_server():
@@ -135,3 +149,85 @@ def test_adapter_reuses_existing_server():
         assert adapter.is_connected is False
 
     asyncio.run(_run())
+
+
+def test_subscribe_timeout_returns_failure():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class FakeClient:
+        async def subscribe(self, request):
+            while True:
+                await asyncio.sleep(0.01)
+                if False:
+                    yield request
+
+        async def close(self):
+            return None
+
+    class FakeHttpxClient:
+        async def aclose(self):
+            return None
+
+    async def fake_build_outbound_client(agent_address, token):
+        return FakeHttpxClient(), FakeClient()
+
+    async def fake_resolver(*args, **kwargs):
+        return None
+
+    mod._build_outbound_client = fake_build_outbound_client
+    result = mod.subscribe_to_task({"agent_address": "http://127.0.0.1:18803", "task_id": "t1", "timeout": 0.01})
+    assert '"success": false' in result
+    assert 'timed out' in result
+
+
+def test_push_notification_helpers():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    payload = mod._push_notification_config_to_dict(
+        type(
+            "Config",
+            (),
+            {
+                "tenant": "t",
+                "id": "c1",
+                "task_id": "task-1",
+                "url": "http://127.0.0.1:9999",
+                "token": "tok",
+                "authentication": type("Auth", (), {"scheme": "bearer", "credentials": "secret"})(),
+            },
+        )()
+    )
+    assert payload["id"] == "c1"
+    assert payload["authentication"]["scheme"] == "bearer"
+
+
+def test_push_notification_tool_payloads():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    built = mod._build_push_notification_config(
+        {
+            "tenant": "tenant-1",
+            "task_id": "task-1",
+            "id": "cfg-1",
+            "url": "http://127.0.0.1:9999",
+            "push_token": "push-1",
+            "authentication": {"scheme": "bearer", "credentials": "abc"},
+        }
+    )
+    assert getattr(built, "task_id", "") == "task-1"
+    assert getattr(getattr(built, "authentication", None), "scheme", "") == "bearer"

@@ -39,6 +39,65 @@ def get_pid_file_path() -> Path:
     return get_hermes_home_path() / SERVER_PID_FILE
 
 
+def _candidate_server_pythons() -> list[str]:
+    """Return plausible Python interpreters for the managed A2A server."""
+    hermes_home = get_hermes_home_path()
+    candidates = [
+        os.environ.get("HERMES_A2A_SERVER_PYTHON", "").strip(),
+        sys.executable,
+        str(hermes_home / "hermes-agent" / ".venv" / "bin" / "python"),
+        str(hermes_home / "hermes-agent" / "venv" / "bin" / "python"),
+    ]
+    resolved: list[str] = []
+    for candidate in candidates:
+        if not candidate:
+            continue
+        if candidate in resolved:
+            continue
+        if Path(candidate).exists():
+            resolved.append(candidate)
+    return resolved
+
+
+def _python_supports_a2a_sdk(python_bin: str) -> bool:
+    """Check whether an interpreter can import the upstream A2A SDK."""
+    try:
+        result = subprocess.run(
+            [
+                python_bin,
+                "-c",
+                (
+                    "import importlib.util, sys; "
+                    "sys.exit(0 if importlib.util.find_spec('a2a.server.agent_execution') else 1)"
+                ),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except Exception:
+        return False
+    return result.returncode == 0
+
+
+def resolve_server_python() -> str:
+    """Pick a Python interpreter that can launch the managed A2A server."""
+    candidates = _candidate_server_pythons()
+    for candidate in candidates:
+        if _python_supports_a2a_sdk(candidate):
+            if candidate != sys.executable:
+                logger.info("Using alternate Python for managed A2A server: %s", candidate)
+            return candidate
+
+    logger.warning(
+        "No Python interpreter with the upstream A2A SDK was detected; "
+        "falling back to %s",
+        sys.executable,
+    )
+    return sys.executable
+
+
 def load_server_config() -> Dict[str, Any]:
     """Load server configuration from main config.yaml.
 
@@ -161,7 +220,8 @@ def start_managed_server() -> Dict[str, Any]:
         return {"success": False, "error": f"Server script not found: {server_script}"}
 
     # Build command
-    cmd = [sys.executable, str(server_script), "--port", str(port), "--host", host]
+    python_bin = resolve_server_python()
+    cmd = [python_bin, str(server_script), "--port", str(port), "--host", host]
 
     if token:
         cmd.extend(["--token", token])

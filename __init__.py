@@ -1,70 +1,683 @@
-"""Hermes A2A plugin built on the official A2A SDK."""
-
 from __future__ import annotations
 
-from .adapter import register_platform
-from .cli import a2a_command, register_cli
-from .tools.outbound import (
-    CALL_A2A_AGENT_SCHEMA,
-    CANCEL_TASK_SCHEMA,
-    DISCOVER_AGENT_CARD_SCHEMA,
-    GET_TASK_STATUS_SCHEMA,
-    LIST_TASKS_SCHEMA,
-    call_a2a_agent_handler,
-    cancel_task_handler,
-    discover_agent_card_handler,
-    get_task_status_handler,
-    list_tasks_handler,
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import threading
+import uuid
+from pathlib import Path
+from typing import Any, Optional
+
+import httpx
+from starlette.applications import Starlette
+from starlette.routing import BaseRoute
+
+from a2a.client import A2ACardResolver, ClientConfig, ClientFactory
+from a2a.server.agent_execution.agent_executor import AgentExecutor
+from a2a.server.agent_execution.context import RequestContext
+from a2a.server.events.event_queue import EventQueue
+from a2a.server.request_handlers import DefaultRequestHandler
+from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
+from a2a.server.tasks.task_updater import TaskUpdater
+
+try:
+    from a2a.server.apps import A2AStarletteApplication
+
+    _HAS_SERVER_APPS = True
+except ImportError:
+    A2AStarletteApplication = None  # type: ignore[assignment]
+    _HAS_SERVER_APPS = False
+
+try:
+    from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes
+
+    _HAS_SERVER_ROUTES = True
+except ImportError:
+    create_agent_card_routes = None  # type: ignore[assignment]
+    create_jsonrpc_routes = None  # type: ignore[assignment]
+    _HAS_SERVER_ROUTES = False
+
+from a2a.types import (
+    Artifact,
+    AgentCapabilities,
+    AgentCard,
+    AgentInterface,
+    AgentSkill,
+    Message,
+    Part,
+    Role,
+    Task,
+    TaskState,
+    TaskStatus,
 )
+from gateway.config import PlatformConfig
+from gateway.platforms.base import BasePlatformAdapter, SendResult
+from hermes_constants import get_hermes_home
+
+_PROTOBUF_SDK = not hasattr(Message, "model_fields")
+_TRANSPORT_JSONRPC = "JSONRPC"
+
+logger = logging.getLogger(__name__)
+
+_STATE: dict[str, Any] = {}
+_STATE_LOCK = threading.Lock()
 
 
-def register(ctx):
-    """Register the rewritten A2A plugin."""
-    register_platform(ctx)
-    ctx.register_tool(
-        name="call_a2a_agent",
-        toolset="a2a",
-        schema=CALL_A2A_AGENT_SCHEMA,
-        handler=call_a2a_agent_handler,
-        emoji="🛰️",
+def _plugin_root() -> Path:
+    return Path(__file__).resolve().parent
+
+
+def _load_yaml(path: Path) -> dict[str, Any]:
+    try:
+        import yaml
+    except Exception:
+        return {}
+    if not path.exists():
+        return {}
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _load_config() -> dict[str, Any]:
+    return _load_yaml(get_hermes_home() / "plugins" / "hermes_a2a" / "config.yaml")
+
+
+def _get_cfg(section: str, key: str, default: Any = None) -> Any:
+    cfg = _load_config()
+    section_data = cfg.get(section)
+    if not isinstance(section_data, dict):
+        return default
+    return section_data.get(key, default)
+
+
+def _server_bind() -> tuple[str, int]:
+    cfg = _load_config()
+    server = cfg.get("server")
+    if not isinstance(server, dict):
+        server = {}
+    host = str(server.get("host") or "0.0.0.0")
+    try:
+        port = int(server.get("port") or 18803)
+    except (TypeError, ValueError):
+        port = 18803
+    return host, port
+
+
+def _public_base_url() -> str:
+    cfg = _load_config()
+    server = cfg.get("server")
+    if not isinstance(server, dict):
+        server = {}
+    base = str(server.get("public_base_url") or "").strip()
+    if base:
+        return base.rstrip("/")
+    host = str(server.get("public_host") or "127.0.0.1").strip() or "127.0.0.1"
+    try:
+        port = int(server.get("port") or 18803)
+    except (TypeError, ValueError):
+        port = 18803
+    return f"http://{host}:{port}"
+
+
+def _get_token() -> str:
+    cfg = _load_config()
+    server = cfg.get("server")
+    token_env = "HERMES_A2A_TOKEN"
+    if isinstance(server, dict):
+        token_env = str(server.get("token_env") or token_env).strip() or token_env
+    return str(os.getenv(token_env, "")).strip()
+
+
+def _toolset_capabilities() -> list[str]:
+    runtime = _load_config().get("runtime")
+    if not isinstance(runtime, dict):
+        return []
+    enabled = runtime.get("enabled_toolsets") or []
+    if isinstance(enabled, list):
+        return [str(item) for item in enabled if str(item).strip()]
+    return []
+
+
+def _inbound_llm_timeout_seconds() -> float | None:
+    runtime = _load_config().get("runtime")
+    if not isinstance(runtime, dict):
+        return None
+    raw = runtime.get("llm_timeout_seconds")
+    if raw in (None, ""):
+        return None
+    try:
+        timeout = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return timeout if timeout > 0 else None
+
+
+async def _can_reach_local_server(host: str, port: int) -> bool:
+    base = _public_base_url().rstrip("/")
+    if not base:
+        base = f"http://127.0.0.1:{port}"
+    try:
+        async with httpx.AsyncClient(timeout=2) as client:
+            response = await client.get(f"{base}/.well-known/agent-card.json")
+        return response.status_code == 200
+    except Exception:
+        return False
+
+
+def _build_agent_card() -> AgentCard:
+    base_url = _public_base_url()
+    host, port = _server_bind()
+    transport_url = f"http://{host}:{port}/a2a/jsonrpc"
+    if _PROTOBUF_SDK:
+        card = AgentCard(
+            name="Hermes A2A",
+            description="Hermes A2A platform backed by the official A2A Python SDK.",
+            version="1.0.0",
+        )
+        card.capabilities.streaming = True
+        card.capabilities.push_notifications = False
+        card.default_input_modes.append("text")
+        card.default_output_modes.extend(["text", "task-status"])
+        card.supported_interfaces.add(
+            url=transport_url,
+            protocol_binding=_TRANSPORT_JSONRPC,
+            protocol_version="1.0.0",
+        )
+        card.provider.url = base_url
+        card.provider.organization = "Hermes"
+        card.skills.add(
+            id="a2a-agent-calling",
+            name="A2A Agent Calling",
+            description="Call remote A2A agents and expose Hermes as an A2A agent.",
+        )
+        card.skills[0].tags.extend(["a2a", "hermes"])
+        card.skills[0].examples.extend(["hello", "summarize this text"])
+        card.skills[0].input_modes.append("text")
+        card.skills[0].output_modes.extend(["text", "task-status"])
+        return card
+
+    return AgentCard(
+        name="Hermes A2A",
+        description="Hermes A2A platform backed by the official A2A Python SDK.",
+        version="1.0.0",
+        url=f"{base_url}/.well-known/agent-card.json",
+        protocol_version="1.0.0",
+        preferred_transport=_TRANSPORT_JSONRPC,
+        capabilities=AgentCapabilities(streaming=True, push_notifications=False),
+        default_input_modes=["text"],
+        default_output_modes=["text", "task-status"],
+        skills=[
+            AgentSkill(
+                id="a2a-agent-calling",
+                name="A2A Agent Calling",
+                description="Call remote A2A agents and expose Hermes as an A2A agent.",
+                tags=["a2a", "hermes"],
+                examples=["hello", "summarize this text"],
+                input_modes=["text"],
+                output_modes=["text", "task-status"],
+            )
+        ],
+        additional_interfaces=[
+            AgentInterface(transport=_TRANSPORT_JSONRPC, url=transport_url),
+        ],
     )
+
+
+def _build_request_handler(llm: Any | None = None) -> DefaultRequestHandler:
+    executor = _HermesA2AExecutor(llm=llm)
+    handler_kwargs = {
+        "agent_executor": executor,
+        "task_store": InMemoryTaskStore(),
+    }
+    if _PROTOBUF_SDK:
+        handler_kwargs["agent_card"] = _build_agent_card()
+    return DefaultRequestHandler(**handler_kwargs)
+
+
+def build_app(llm: Any | None = None):
+    handler = _build_request_handler(llm=llm)
+    card = _build_agent_card()
+    if _HAS_SERVER_APPS and A2AStarletteApplication is not None:
+        return A2AStarletteApplication(
+            agent_card=card,
+            http_handler=handler,
+        ).build(
+            agent_card_url="/.well-known/agent-card.json",
+            rpc_url="/a2a/jsonrpc",
+        )
+    if _HAS_SERVER_ROUTES and create_agent_card_routes is not None and create_jsonrpc_routes is not None:
+        routes: list[BaseRoute] = []
+        routes.extend(
+            create_agent_card_routes(
+                card,
+                card_url="/.well-known/agent-card.json",
+            )
+        )
+        routes.extend(
+            create_jsonrpc_routes(
+                handler,
+                rpc_url="/a2a/jsonrpc",
+            )
+        )
+        return Starlette(routes=routes)
+    raise RuntimeError("Installed a2a-sdk does not provide a supported HTTP server interface")
+
+
+def _extract_part_text(part: Any) -> str:
+    if part is None:
+        return ""
+    if _PROTOBUF_SDK:
+        text = getattr(part, "text", None)
+        if text:
+            return str(text)
+        return ""
+    text = getattr(part, "text", None)
+    if text:
+        return str(text)
+    root = getattr(part, "root", None)
+    if root is not None:
+        text = getattr(root, "text", None)
+        if text:
+            return str(text)
+    if hasattr(part, "model_dump"):
+        dumped = part.model_dump(by_alias=True)
+        if isinstance(dumped, dict):
+            text = dumped.get("text")
+            if text:
+                return str(text)
+    return ""
+
+
+def _extract_message_text(message: Message | None) -> list[str]:
+    if message is None:
+        return []
+    texts: list[str] = []
+    for part in getattr(message, "parts", []) or []:
+        text = _extract_part_text(part).strip()
+        if text:
+            texts.append(text)
+    return texts
+
+
+def _extract_artifact_text(artifact: Artifact | None) -> list[str]:
+    if artifact is None:
+        return []
+    texts: list[str] = []
+    for part in getattr(artifact, "parts", []) or []:
+        text = _extract_part_text(part).strip()
+        if text:
+            texts.append(text)
+    return texts
+
+
+def _collect_client_event_text(event: Any) -> list[str]:
+    texts: list[str] = []
+    if isinstance(event, Message):
+        return _extract_message_text(event)
+
+    has_field = getattr(event, "HasField", None)
+    if callable(has_field):
+        if event.HasField("message"):
+            return _extract_message_text(event.message)
+        if event.HasField("task"):
+            for artifact in getattr(event.task, "artifacts", []) or []:
+                texts.extend(_extract_artifact_text(artifact))
+            status_message = getattr(getattr(event.task, "status", None), "message", None)
+            texts.extend(_extract_message_text(status_message))
+            return texts
+        if event.HasField("artifact_update"):
+            texts.extend(_extract_artifact_text(event.artifact_update.artifact))
+            return texts
+        if event.HasField("status_update"):
+            status_message = getattr(getattr(event.status_update, "status", None), "message", None)
+            texts.extend(_extract_message_text(status_message))
+            return texts
+
+    if isinstance(event, tuple) and len(event) == 2:
+        task, update = event
+        if task is not None:
+            for artifact in getattr(task, "artifacts", []) or []:
+                texts.extend(_extract_artifact_text(artifact))
+            status_message = getattr(getattr(task, "status", None), "message", None)
+            texts.extend(_extract_message_text(status_message))
+        if update is not None:
+            artifact = getattr(update, "artifact", None)
+            if artifact is not None:
+                texts.extend(_extract_artifact_text(artifact))
+            status = getattr(update, "status", None)
+            if status is not None:
+                texts.extend(_extract_message_text(getattr(status, "message", None)))
+        return texts
+
+    return texts
+
+
+class _HermesA2AExecutor(AgentExecutor):
+    def __init__(self, llm: Any | None = None) -> None:
+        self._llm = llm
+
+    async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
+        user_input = context.get_user_input().strip()
+        task_id = context.task_id or str(uuid.uuid4())
+        context_id = context.context_id or str(uuid.uuid4())
+        user_message = context.message
+        if user_message is None:
+            return
+
+        if _PROTOBUF_SDK:
+            await event_queue.enqueue_event(
+                Task(
+                    id=task_id,
+                    context_id=context_id,
+                    status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+                    history=[user_message],
+                )
+            )
+        else:
+            await event_queue.enqueue_event(
+                Task(
+                    id=task_id,
+                    context_id=context_id,
+                    status=TaskStatus(state=TaskState.submitted),
+                    history=[user_message],
+                )
+            )
+
+        updater = TaskUpdater(
+            event_queue=event_queue,
+            task_id=task_id,
+            context_id=context_id,
+        )
+        await updater.start_work(message=updater.new_agent_message([Part(text="Working...")]))
+
+        text = await self._answer(user_input)
+        await updater.add_artifact(
+            parts=[Part(text=text)],
+            name="response",
+            last_chunk=True,
+        )
+        await updater.complete()
+
+    async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
+        updater = TaskUpdater(
+            event_queue=event_queue,
+            task_id=context.task_id or "",
+            context_id=context.context_id or "",
+        )
+        await updater.cancel()
+
+    async def _answer(self, user_input: str) -> str:
+        if not user_input:
+            return "Hello."
+        if self._llm is None:
+            return user_input
+        timeout = _inbound_llm_timeout_seconds()
+        try:
+            result = await self._llm.acomplete(
+                messages=[{"role": "user", "content": user_input}],
+                purpose="a2a-inbound",
+                timeout=timeout,
+            )
+            return str(result.text or "").strip() or user_input
+        except Exception as exc:
+            logger.warning(
+                "LLM completion failed for a2a-inbound (timeout=%s): %s",
+                timeout if timeout is not None else "default",
+                exc,
+            )
+            return user_input
+
+
+class _HermesA2AAdapter(BasePlatformAdapter):
+    def __init__(self, config: PlatformConfig) -> None:
+        from gateway.config import Platform
+
+        super().__init__(config, platform=Platform("a2a"))
+        self._server_task: asyncio.Task | None = None
+        self._server_app: Any | None = None
+        self._server: Any | None = None
+        self._llm = _STATE.get("llm")
+
+    def _ensure_llm(self) -> Any | None:
+        if self._llm is not None:
+            return self._llm
+        self._llm = _STATE.get("llm")
+        return self._llm
+
+    async def connect(self) -> bool:
+        if self._running:
+            return True
+        if self._server_task and not self._server_task.done():
+            self._mark_connected()
+            return True
+        host, port = _server_bind()
+        if await _can_reach_local_server(host, port):
+            logger.info("A2A server already reachable on %s:%s; reusing it", host, port)
+            self._mark_connected()
+            return True
+        if not _get_token():
+            logger.info("A2A server starting without bearer token")
+        self._server_app = build_app(llm=self._ensure_llm())
+        import uvicorn
+        config = uvicorn.Config(
+            self._server_app,
+            host=host,
+            port=port,
+            log_level="info",
+        )
+        self._server = uvicorn.Server(config)
+        self._server_task = asyncio.create_task(self._server.serve())
+        await asyncio.sleep(0.2)
+        if self._server_task.done():
+            try:
+                self._server_task.result()
+            except BaseException as exc:
+                logger.error("A2A server failed to start: %s", exc)
+            self._server_task = None
+            self._server = None
+            self._server_app = None
+            return False
+        self._mark_connected()
+        logger.info("A2A server started on http://%s:%s", host, port)
+        return True
+
+    async def disconnect(self) -> None:
+        if self._server is not None:
+            try:
+                self._server.should_exit = True
+            except Exception:
+                pass
+        if self._server_task is not None:
+            self._server_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._server_task
+        self._server_task = None
+        self._server = None
+        self._server_app = None
+        self._mark_disconnected()
+
+    async def send(
+        self,
+        chat_id: str,
+        content: str,
+        reply_to: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> SendResult:
+        return SendResult(success=False, error="A2A platform adapter does not support outbound send")
+
+    async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
+        return {"name": "Hermes A2A", "type": "channel"}
+
+    def get_help_text(self) -> str:
+        return "Hermes A2A platform plugin."
+
+
+def _register_tooldiscover(ctx) -> None:
     ctx.register_tool(
         name="discover_agent_card",
         toolset="a2a",
-        schema=DISCOVER_AGENT_CARD_SCHEMA,
-        handler=discover_agent_card_handler,
-        emoji="🪪",
+        schema={
+            "name": "discover_agent_card",
+            "description": "Fetch and parse an A2A agent card.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "agent_address": {"type": "string"},
+                },
+                "required": ["agent_address"],
+            },
+        },
+        handler=discover_agent_card,
+        description="Fetch an A2A agent card.",
     )
-    ctx.register_tool(
-        name="get_task_status",
-        toolset="a2a",
-        schema=GET_TASK_STATUS_SCHEMA,
-        handler=get_task_status_handler,
-        emoji="📍",
-    )
-    ctx.register_tool(
-        name="cancel_task",
-        toolset="a2a",
-        schema=CANCEL_TASK_SCHEMA,
-        handler=cancel_task_handler,
-        emoji="🛑",
-    )
-    ctx.register_tool(
-        name="list_tasks",
-        toolset="a2a",
-        schema=LIST_TASKS_SCHEMA,
-        handler=list_tasks_handler,
-        emoji="📋",
-    )
-    ctx.register_command(
-        "a2a",
-        a2a_command,
-        description="A2A plugin session command",
-        args_hint="peers|call|discover|status|tasks|runtime-start",
-    )
-    ctx.register_cli_command(
+
+
+def discover_agent_card(args: dict, **_: Any) -> str:
+    agent_address = str(args.get("agent_address") or "").strip()
+    if not agent_address:
+        return json.dumps({"success": False, "error": "agent_address is required"})
+    url = agent_address.rstrip("/") + "/.well-known/agent-card.json"
+    try:
+        data = httpx.get(url, timeout=20).json()
+        return json.dumps({"success": True, "agent_card": data})
+    except Exception as exc:
+        return json.dumps({"success": False, "error": str(exc)})
+
+
+def call_a2a_agent(args: dict, **_: Any) -> str:
+    agent_address = str(args.get("agent_address") or "").strip()
+    peer_name = str(args.get("peer_name") or "").strip()
+    task_query = str(args.get("task_query") or "").strip()
+    if not agent_address and peer_name:
+        for peer in (_load_config().get("peers") or []):
+            if isinstance(peer, dict) and str(peer.get("name", "")).strip() == peer_name:
+                agent_address = str(peer.get("url") or "").strip()
+                break
+    if not agent_address:
+        return json.dumps({"success": False, "error": "agent_address (or peer_name) is required"})
+    if not task_query:
+        return json.dumps({"success": False, "error": "task_query is required"})
+    token = str(args.get("token") or "").strip()
+    if not token and peer_name:
+        for peer in (_load_config().get("peers") or []):
+            if isinstance(peer, dict) and str(peer.get("name", "")).strip() == peer_name:
+                env_name = str(peer.get("token_env") or "").strip()
+                if env_name:
+                    token = str(os.getenv(env_name, "")).strip()
+                break
+    if not token:
+        token = str(os.getenv("A2A_DEFAULT_TOKEN", "")).strip()
+
+    async def _run() -> dict[str, Any]:
+        headers = {}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        async with httpx.AsyncClient(timeout=30, headers=headers) as httpx_client:
+            resolver = A2ACardResolver(httpx_client, agent_address.rstrip("/"))
+            card = await resolver.get_agent_card()
+            factory = ClientFactory(ClientConfig(httpx_client=httpx_client))
+            client = factory.create(card)
+            if _PROTOBUF_SDK:
+                from a2a.types.a2a_pb2 import SendMessageConfiguration, SendMessageRequest
+
+                message = Message(
+                    role=Role.ROLE_USER,
+                    message_id=str(uuid.uuid4()),
+                    parts=[Part(text=task_query)],
+                )
+                request = SendMessageRequest(
+                    message=message,
+                    configuration=SendMessageConfiguration(),
+                )
+            else:
+                message = Message(
+                    role=Role.user,
+                    messageId=str(uuid.uuid4()),
+                    parts=[Part(text=task_query)],
+                )
+                request = message
+            texts: list[str] = []
+            async for event in client.send_message(request):
+                texts.extend(_collect_client_event_text(event))
+            return {
+                "success": True,
+                "agent_address": agent_address,
+                "response": "\n".join(t for t in texts if t).strip(),
+            }
+
+    try:
+        return json.dumps(asyncio.run(_run()))
+    except Exception as exc:
+        return json.dumps({"success": False, "error": str(exc), "agent_address": agent_address})
+
+
+def _a2a_command(raw_args: str) -> str:
+    raw = raw_args.strip()
+    if not raw or raw in {"help", "-h", "--help"}:
+        return "Usage: /a2a status | /a2a peers"
+    if raw == "status":
+        return "A2A platform is loaded."
+    if raw == "peers":
+        peers = _load_config().get("peers") or []
+        names = [str(p.get("name")) for p in peers if isinstance(p, dict) and p.get("name")]
+        return "Peers: " + (", ".join(names) if names else "(none)")
+    return "Unknown command"
+
+
+def _skill_path() -> Path:
+    return _plugin_root() / "skills" / "a2a-agent-calling" / "SKILL.md"
+
+
+def register(ctx) -> None:
+    with _STATE_LOCK:
+        _STATE["llm"] = getattr(ctx, "llm", None)
+
+    ctx.register_platform(
         name="a2a",
-        help="A2A plugin commands",
-        setup_fn=register_cli,
-        handler_fn=a2a_command,
+        label="A2A",
+        adapter_factory=lambda cfg: _HermesA2AAdapter(cfg),
+        check_fn=lambda: True,
+        validate_config=lambda cfg: True,
+        setup_fn=lambda: None,
+        required_env=["HERMES_A2A_TOKEN"],
+        install_hint="Install the official a2a-sdk[http-server] dependency.",
+        max_message_length=32768,
+        allow_update_command=False,
+        platform_hint="You are using the Hermes A2A platform.",
     )
+
+    ctx.register_tool(
+        name="call_a2a_agent",
+        toolset="a2a",
+        schema={
+            "name": "call_a2a_agent",
+            "description": "Call an external A2A-compatible agent.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "peer_name": {"type": "string"},
+                    "agent_address": {"type": "string"},
+                    "task_query": {"type": "string"},
+                    "token": {"type": "string"},
+                },
+                "required": ["task_query"],
+            },
+        },
+        handler=call_a2a_agent,
+        description="Call an A2A agent.",
+    )
+    _register_tooldiscover(ctx)
+    ctx.register_command("a2a", _a2a_command, description="A2A status and peers")
+    ctx.register_skill("a2a-agent-calling", _skill_path(), "Hermes A2A calling guide")
+
+
+__all__ = [
+    "call_a2a_agent",
+    "discover_agent_card",
+    "register",
+]

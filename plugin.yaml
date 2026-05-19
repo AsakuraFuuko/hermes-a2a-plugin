@@ -1,15 +1,15 @@
-name: a2a
-version: 3.0.0
-description: Hermes A2A plugin on official SDK.
-author: A2A Plugin contributors
+name: hermes_a2a
+version: 1.0.0
+description: Hermes A2A platform plugin built on the official A2A Python SDK.
+author: Hermes
 kind: platform
 
 provides_tools:
-  - call_a2a_agent
   - discover_agent_card
-  - get_task_status
-  - cancel_task
-  - list_tasks
+  - call_a2a_agent
 
 provides_commands:
   - a2a
+
+provides_skills:
+  - a2a-agent-calling

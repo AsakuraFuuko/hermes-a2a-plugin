@@ -27,18 +27,13 @@ Usage:
   hermes a2a peers
 """
 
-import sys
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-# Add Hermes main project to Python path for hermes_constants import
-_HERMES_PROJECT = Path(__file__).parent.parent.parent / "hermes-agent"
-if _HERMES_PROJECT.exists() and str(_HERMES_PROJECT) not in sys.path:
-    sys.path.insert(0, str(_HERMES_PROJECT))
-
 from .core.utils import get_logger, get_hermes_home_path
 from .core.config import load_config, A2APluginConfig, create_default_config
+from .adapter import register_platform as _register_platform
 
 # Module logger
 logger = get_logger("plugin")
@@ -49,16 +44,6 @@ _CONFIG_FILE = _HERMES_HOME / "plugins" / "a2a" / "config.yaml"
 
 # Global configuration (loaded on first access)
 _config: Optional[A2APluginConfig] = None
-_auto_started: bool = False
-
-
-def _should_auto_start_server() -> bool:
-    """Return whether plugin registration should auto-start the inbound server."""
-    argv = [arg.lower() for arg in sys.argv[1:]]
-    if "gateway" in argv and "run" in argv:
-        return True
-    value = os.environ.get("HERMES_A2A_AUTO_START", "")
-    return value.lower() in {"1", "true", "yes", "on"}
 
 
 def get_config() -> A2APluginConfig:
@@ -91,16 +76,11 @@ def reload_config() -> A2APluginConfig:
 
 
 def ensure_server_running() -> bool:
-    """Ensure A2A server is running (auto-start if configured).
+    """Ensure A2A server is running when plugin config allows startup.
 
     Returns:
         True if server is running, False otherwise
     """
-    global _auto_started
-
-    if _auto_started:
-        return True
-
     config = get_config()
 
     # Check if server is enabled in config
@@ -113,7 +93,6 @@ def ensure_server_running() -> bool:
 
     if check_port_in_use(config.server.host, config.server.port):
         logger.info(f"A2A server already running on port {config.server.port}")
-        _auto_started = True
         return True
 
     # Auto-start server
@@ -125,7 +104,6 @@ def ensure_server_running() -> bool:
 
         if result.get("success"):
             logger.info(f"A2A server started successfully (PID: {result.get('pid')})")
-            _auto_started = True
             return True
         else:
             logger.warning(f"Failed to auto-start A2A server: {result.get('error')}")
@@ -526,10 +504,7 @@ def register(ctx):
         list_tasks_handler,
     )
 
-    # Auto-start only in gateway runtime or when explicitly requested. This keeps
-    # CLI imports/tool discovery from unexpectedly binding a local port.
-    if _should_auto_start_server():
-        ensure_server_running()
+    _register_platform(ctx)
 
     # Register tools
     ctx.register_tool(

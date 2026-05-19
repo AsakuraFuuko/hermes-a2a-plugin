@@ -12,11 +12,9 @@ Hermes Agent 插件，支持与外部 A2A (Agent-to-Agent) 协议兼容的 Agent
 
 ```bash
 git clone https://github.com/AsakuraFuuko/hermes-a2a-plugin ~/.hermes/plugins/a2a
-mkdir -p ~/.hermes/hooks
-cp -R ~/.hermes/plugins/a2a/hooks/a2a-autoload ~/.hermes/hooks/
 hermes plugins enable a2a
 
-# 重启 Gateway 后，hook 会加载插件并启动入站 A2A Server
+# 重启 Gateway 后，A2A platform adapter 会确保入站 A2A Server 已启动
 hermes gateway restart
 ```
 
@@ -59,9 +57,10 @@ HERMES_A2A_TOKEN=your-hermes-token
 ```
 
 `HERMES_A2A_TOKEN` 用于保护入站 A2A Server。只要 `server.host` 不是
-`127.0.0.1`，就应该设置这个 token。插件只会在 Hermes gateway 运行时自动启动
-入站 server；非 gateway 场景可用 `/a2a server start` 或 `hermes a2a server start`
-手动启动。
+`127.0.0.1`，就应该设置这个 token。插件在 Hermes gateway 启动并装载
+`a2a_gateway` platform 时，会通过 platform adapter 的 `connect()` 路径确保
+入站 server 已运行；非 gateway 场景可用 `/a2a server start` 或
+`hermes a2a server start` 手动启动。
 
 ---
 

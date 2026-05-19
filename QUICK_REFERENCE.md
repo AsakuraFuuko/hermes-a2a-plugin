@@ -13,7 +13,7 @@
 # 推荐：通过插件管理命令启动 managed server
 /a2a server start
 
-# 或启用 gateway startup hook 后重启 Gateway 自动启动
+# 或重启 Gateway 让 A2A platform adapter 自动确保 server 运行
 hermes gateway restart
 ```
 

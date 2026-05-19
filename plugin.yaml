@@ -3,6 +3,7 @@ version: 2.3.0
 description: A2A v0.3.0 interoperability — multi-peer management, embedded A2A server, call external agents
 author: A2A Plugin contributors
 updated: 2026-04-17
+kind: platform
 
 provides_tools:
   - call_a2a_agent

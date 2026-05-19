@@ -61,7 +61,5 @@ class TestEndToEnd:
         from a2a.core.utils import check_port_in_use
 
         assert check_port_in_use("127.0.0.1", 18802) is True
-
-
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-m", "e2e"])

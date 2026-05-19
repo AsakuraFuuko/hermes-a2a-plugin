@@ -17,7 +17,7 @@
 | **Resilience / Observability** | `test_circuit_breaker.py`, `test_audit_*.py`, `test_streaming_cleanup.py` | 23 | ✅ |
 | **Integration** | `test_integration.py` | 10 (2 skipped) | ✅ |
 | **Live / Protocol** | `test_e2e.py`, `test_protocol_regression_integration.py` | 需要显式运行 | 可选 |
-| **总计** | **13 文件** | **79 passed, 2 skipped, 3 deselected** | ✅ |
+| **总计** | **14 文件** | **以当前测试结果为准** | ✅ |
 
 ---
 
@@ -79,6 +79,7 @@ tests/
 ├── test_config_parser.py
 ├── test_core_types.py      # Core 类型测试 (11 tests)
 ├── test_core_utils.py      # Core 工具测试 (12 tests)
+├── test_adapter.py         # Platform bootstrap 测试
 ├── test_integration.py     # 集成测试 (10 tests)
 ├── test_protocol_regression_integration.py
 ├── test_server_runtime.py

@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import json
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
@@ -56,6 +57,7 @@ class TestPluginLoading:
         assert hasattr(a2a, "get_config")
         assert hasattr(a2a, "reload_config")
         assert hasattr(a2a, "ensure_server_running")
+        assert hasattr(a2a, "register")
 
     def test_config_loading(self):
         """测试配置加载."""
@@ -147,6 +149,30 @@ class TestSlashCommands:
             "add-peer demo http://127.0.0.1:18888 DEMO_TOKEN",
             "remove-peer demo",
         ]
+
+
+class TestPlatformRegistration:
+    """平台注册与 bootstrap 行为测试."""
+
+    def test_register_wires_platform_tools_and_commands(self, monkeypatch):
+        import a2a
+
+        ctx = SimpleNamespace(
+            register_platform=MagicMock(),
+            register_tool=MagicMock(),
+            register_command=MagicMock(),
+            register_skill=MagicMock(),
+            register_cli_command=MagicMock(),
+        )
+        monkeypatch.setattr(a2a.Path, "iterdir", lambda _self: [])
+        monkeypatch.setattr(a2a.Path, "exists", lambda _self: False)
+
+        a2a.register(ctx)
+
+        ctx.register_platform.assert_called_once()
+        assert ctx.register_tool.call_count == 4
+        ctx.register_command.assert_called_once()
+        ctx.register_cli_command.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ def test_build_agent_card_spec_defaults(monkeypatch):
     assert card["preferredTransport"] == "JSONRPC"
     assert card["supportedInterfaces"][0]["protocolVersion"] == "1.0.0"
     assert card["additionalInterfaces"][0]["transport"] == "JSONRPC"
+    assert card["supportedInterfaces"][0]["url"] == card["url"]
     assert card["capabilities"]["streaming"] is True
     assert len(card["skills"]) >= 5
 

@@ -87,6 +87,38 @@ def _is_v1_protocol(protocol_version: str) -> bool:
     return version.startswith("1.")
 
 
+def _http_protocol_version(protocol_version: str) -> str:
+    """Return the HTTP header form of the negotiated A2A version."""
+    version = (protocol_version or "").strip()
+    if not version:
+        return ""
+    parts = version.split(".")
+    if len(parts) >= 2:
+        return ".".join(parts[:2])
+    return version
+
+
+def _send_method_name(protocol_version: str) -> str:
+    """Return the preferred send method name for a negotiated protocol version."""
+    if _is_v1_protocol(protocol_version):
+        return "SendMessage"
+    return "message/send"
+
+
+def _task_get_method_name(protocol_version: str) -> str:
+    """Return the preferred task-get method name for a negotiated protocol version."""
+    if _is_v1_protocol(protocol_version):
+        return "GetTask"
+    return "tasks/get"
+
+
+def _tasks_list_method_name(protocol_version: str) -> str:
+    """Return the preferred task-list method name for a negotiated protocol version."""
+    if _is_v1_protocol(protocol_version):
+        return "ListTasks"
+    return "tasks/list"
+
+
 def _cached_agent_card(peer_url: str) -> dict:
     """Fetch and cache a peer Agent Card for short-lived version negotiation."""
     cache_key = peer_url.rstrip("/")
@@ -111,7 +143,7 @@ def _build_send_payload(message: str, session_id: str | None, protocol_version: 
         payload = {
             "jsonrpc": "2.0",
             "id": request_id,
-            "method": "message/send",
+            "method": _send_method_name(protocol_version),
             "params": {
                 "message": {
                     "messageId": message_id,
@@ -124,7 +156,7 @@ def _build_send_payload(message: str, session_id: str | None, protocol_version: 
         payload = {
             "jsonrpc": "2.0",
             "id": request_id,
-            "method": "message/send",
+            "method": _send_method_name(protocol_version),
             "params": {
                 "message": {
                     "messageId": message_id,
@@ -152,6 +184,13 @@ def _build_task_get_payload(task_id: str) -> dict:
     }
 
 
+def _build_task_get_payload_for_version(task_id: str, protocol_version: str) -> dict:
+    """Build a version-aware task get JSON-RPC payload."""
+    payload = _build_task_get_payload(task_id)
+    payload["method"] = _task_get_method_name(protocol_version)
+    return payload
+
+
 def _build_tasks_list_payload(context_id: str | None = None) -> dict:
     """Build a tasks/list JSON-RPC payload."""
     import uuid
@@ -165,6 +204,28 @@ def _build_tasks_list_payload(context_id: str | None = None) -> dict:
     if context_id:
         payload["params"]["contextId"] = context_id
     return payload
+
+
+def _build_tasks_list_payload_for_version(
+    context_id: str | None, protocol_version: str
+) -> dict:
+    """Build a version-aware tasks list JSON-RPC payload."""
+    payload = _build_tasks_list_payload(context_id)
+    payload["method"] = _tasks_list_method_name(protocol_version)
+    return payload
+
+
+def _request_headers(token: str, protocol_version: str) -> dict[str, str]:
+    """Build HTTP headers for an A2A JSON-RPC request."""
+    headers = {
+        "Content-Type": "application/json",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    http_version = _http_protocol_version(protocol_version)
+    if http_version:
+        headers["A2A-Version"] = http_version
+    return headers
 
 
 def _run_async(coro):
@@ -234,11 +295,12 @@ async def _a2a_call(
     if session_id:
         logger.debug("A2A call with contextId: %s", session_id)
 
-    headers = {
-        "Content-Type": "application/json",
-    }
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    headers = _request_headers(token, protocol_version)
+    payloads = [payload]
+    if _is_v1_protocol(protocol_version):
+        legacy_payload = dict(payload)
+        legacy_payload["method"] = "message/send"
+        payloads.append(legacy_payload)
 
     # Retry with exponential backoff (max 3 attempts)
     max_attempts = 3
@@ -247,7 +309,37 @@ async def _a2a_call(
     for attempt in range(1, max_attempts + 1):
         try:
             client = _get_http_client()
-            response = client.post(endpoint, json=payload, headers=headers)
+            response = None
+            last_method = payloads[0]["method"]
+            for index, candidate_payload in enumerate(payloads):
+                last_method = str(candidate_payload.get("method") or "")
+                response = client.post(endpoint, json=candidate_payload, headers=headers)
+                if response.status_code != 200:
+                    break
+                try:
+                    candidate_result = response.json()
+                except json.JSONDecodeError:
+                    raise
+
+                if (
+                    index < len(payloads) - 1
+                    and isinstance(candidate_result, dict)
+                    and isinstance(candidate_result.get("error"), dict)
+                    and candidate_result["error"].get("code") == -32601
+                ):
+                    logger.info(
+                        "A2A peer rejected method %s for %s, falling back to legacy method",
+                        last_method,
+                        peer_url,
+                    )
+                    continue
+                result = candidate_result
+                break
+            else:
+                result = {}
+
+            if response is None:
+                raise A2ANetworkError("No response returned from remote agent")
 
             if response.status_code == 401 or response.status_code == 403:
                 raise A2AAuthError(f"Authentication failed: {response.status_code}")
@@ -260,17 +352,18 @@ async def _a2a_call(
             if response.status_code != 200:
                 raise A2ANetworkError(f"Unexpected status: {response.status_code}")
 
-            # Parse response
-            result = response.json()
+            if isinstance(result, dict) and isinstance(result.get("error"), dict):
+                err = result["error"]
+                raise A2AAgentError(
+                    f"{err.get('message') or 'Remote error'} (code={err.get('code')}, method={last_method})"
+                )
+
             extracted = _extract_response_text(result)
             if extracted:
                 return extracted
 
             logger.warning("Empty response from A2A agent: %s", result)
-            result_data = result.get("result", {})
-            status_data = result_data.get("status", {})
-            state = status_data.get("state") or result_data.get("state") or "unknown"
-            task_id = result_data.get("id") or result.get("id")
+            state, task_id = _response_state_and_task_id(result)
             raise A2AAgentError(
                 "Remote agent returned no text content "
                 f"(state={state}, task_id={task_id})."
@@ -362,15 +455,37 @@ def _collect_text_from_parts(parts: list) -> list[str]:
     return texts
 
 
+def _unwrap_result_payload(result: dict) -> dict:
+    """Unwrap version-specific result envelopes into a task-or-message-like object."""
+    if not isinstance(result, dict):
+        return {}
+
+    result_data = result.get("result", {})
+    if not isinstance(result_data, dict):
+        return {}
+
+    for key in ("task", "message"):
+        candidate = result_data.get(key)
+        if isinstance(candidate, dict):
+            return candidate
+
+    return result_data
+
+
 def _extract_response_text(result: dict) -> str:
     """Extract response text from an A2A JSON-RPC response across protocol shapes."""
-    result_data = result.get("result", {}) if isinstance(result, dict) else {}
+    result_data = _unwrap_result_payload(result)
     status_data = result_data.get("status", {}) if isinstance(result_data, dict) else {}
     message_data = status_data.get("message", {}) if isinstance(status_data, dict) else {}
 
     texts = _collect_text_from_parts(message_data.get("parts", []))
     if texts:
         return "\n".join(texts)
+
+    if isinstance(result_data, dict):
+        texts = _collect_text_from_parts(result_data.get("parts", []))
+        if texts:
+            return "\n".join(texts)
 
     history = result_data.get("history", []) if isinstance(result_data, dict) else []
     for msg in history:
@@ -396,6 +511,23 @@ def _extract_response_text(result: dict) -> str:
             return str(result_data["content"])
 
     return ""
+
+
+def _response_state_and_task_id(result: dict) -> tuple[str, str | None]:
+    """Extract task state and task identifier from mixed protocol responses."""
+    result_data = _unwrap_result_payload(result)
+    if not isinstance(result_data, dict):
+        return "unknown", result.get("id") if isinstance(result, dict) else None
+
+    status_data = result_data.get("status", {})
+    state = "unknown"
+    if isinstance(status_data, dict):
+        state = status_data.get("state") or state
+    state = result_data.get("state") or state
+    task_id = result_data.get("id")
+    if task_id is None and isinstance(result, dict):
+        task_id = result.get("id")
+    return str(state or "unknown"), task_id
 
 
 def _default_context_id(peer_key: str, parent_session_id: str) -> str:
@@ -698,13 +830,8 @@ async def _get_task_status(
     """
     endpoint = _resolve_jsonrpc_endpoint(peer_url)
 
-    payload = _build_task_get_payload(task_id)
-
-    headers = {
-        "Content-Type": "application/json",
-    }
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    payload = _build_task_get_payload_for_version(task_id, protocol_version)
+    headers = _request_headers(token, protocol_version)
 
     try:
         client = _get_http_client()
@@ -720,10 +847,28 @@ async def _get_task_status(
             raise A2ANetworkError(f"Unexpected status: {response.status_code}")
 
         result = response.json()
+        if (
+            _is_v1_protocol(protocol_version)
+            and isinstance(result, dict)
+            and isinstance(result.get("error"), dict)
+            and result["error"].get("code") == -32601
+        ):
+            fallback = _build_task_get_payload(task_id)
+            response = client.post(endpoint, json=fallback, headers=headers)
+            if response.status_code != 200:
+                raise A2ANetworkError(f"Unexpected status: {response.status_code}")
+            result = response.json()
+
+        if isinstance(result, dict) and isinstance(result.get("error"), dict):
+            err = result["error"]
+            raise A2AAgentError(f"{err.get('message') or 'Remote error'} (code={err.get('code')})")
 
         # Extract task from response
         if "result" in result:
-            return result.get("result", {})
+            task_result = result.get("result", {})
+            if isinstance(task_result, dict) and isinstance(task_result.get("task"), dict):
+                return task_result["task"]
+            return task_result
         else:
             raise A2AAgentError(f"Invalid response: {result}")
 
@@ -882,13 +1027,8 @@ async def _list_tasks(
     """
     endpoint = _resolve_jsonrpc_endpoint(peer_url)
 
-    payload = _build_tasks_list_payload(context_id)
-
-    headers = {
-        "Content-Type": "application/json",
-    }
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    payload = _build_tasks_list_payload_for_version(context_id, protocol_version)
+    headers = _request_headers(token, protocol_version)
 
     try:
         client = _get_http_client()
@@ -904,6 +1044,17 @@ async def _list_tasks(
             raise A2ANetworkError(f"Unexpected status: {response.status_code}")
 
         result = response.json()
+        if (
+            _is_v1_protocol(protocol_version)
+            and isinstance(result, dict)
+            and isinstance(result.get("error"), dict)
+            and result["error"].get("code") == -32601
+        ):
+            fallback = _build_tasks_list_payload(context_id)
+            response = client.post(endpoint, json=fallback, headers=headers)
+            if response.status_code != 200:
+                raise A2ANetworkError(f"Unexpected status: {response.status_code}")
+            result = response.json()
 
         if isinstance(result, dict) and isinstance(result.get("error"), dict):
             err = result["error"]
@@ -917,7 +1068,12 @@ async def _list_tasks(
 
         # Extract tasks from response
         if "result" in result:
-            return result.get("result", {})
+            list_result = result.get("result", {})
+            if isinstance(list_result, dict):
+                for key in ("tasks", "items"):
+                    if key in list_result:
+                        return list_result[key]
+            return list_result
         else:
             raise A2AAgentError(f"Invalid response: {result}")
 

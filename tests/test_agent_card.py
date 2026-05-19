@@ -12,7 +12,10 @@ from a2a.core.agent_card import (
 )
 from a2a.tools.a2a_tools import _resolve_jsonrpc_endpoint
 from a2a.tools.a2a_tools import _build_send_payload
+from a2a.tools.a2a_tools import _build_task_get_payload_for_version
+from a2a.tools.a2a_tools import _build_tasks_list_payload_for_version
 from a2a.tools.a2a_tools import _extract_response_text
+from a2a.tools.a2a_tools import _request_headers
 
 
 def test_normalize_agent_card_v03_shape():
@@ -105,11 +108,39 @@ def test_build_send_payload_v03_shape():
 def test_build_send_payload_v10_shape():
     payload = _build_send_payload("ping", "ctx-1", "1.0.0")
 
-    assert payload["method"] == "message/send"
+    assert payload["method"] == "SendMessage"
     assert payload["params"]["message"]["role"] == "ROLE_USER"
     assert payload["params"]["message"]["parts"][0]["text"] == "ping"
     assert "kind" not in payload["params"]["message"]["parts"][0]
     assert payload["params"]["message"]["contextId"] == "ctx-1"
+
+
+def test_build_task_get_payload_v10_shape():
+    payload = _build_task_get_payload_for_version("task-1", "1.0.0")
+
+    assert payload["method"] == "GetTask"
+    assert payload["params"]["id"] == "task-1"
+
+
+def test_build_tasks_list_payload_v10_shape():
+    payload = _build_tasks_list_payload_for_version("ctx-1", "1.0.0")
+
+    assert payload["method"] == "ListTasks"
+    assert payload["params"]["contextId"] == "ctx-1"
+
+
+def test_request_headers_include_a2a_version_for_v1():
+    headers = _request_headers("secret", "1.0.0")
+
+    assert headers["Authorization"] == "Bearer secret"
+    assert headers["A2A-Version"] == "1.0"
+
+
+def test_request_headers_omit_a2a_version_when_unknown():
+    headers = _request_headers("", "")
+
+    assert "Authorization" not in headers
+    assert "A2A-Version" not in headers
 
 
 def test_extract_response_text_v03_shape():
@@ -148,3 +179,41 @@ def test_extract_response_text_v10_like_shape():
     }
 
     assert _extract_response_text(response) == "pong from v10"
+
+
+def test_extract_response_text_v10_wrapped_task_shape():
+    response = {
+        "jsonrpc": "2.0",
+        "id": "req-1",
+        "result": {
+            "task": {
+                "id": "task-1",
+                "status": {
+                    "state": "completed",
+                    "message": {
+                        "parts": [
+                            {"text": "pong from wrapped task"},
+                        ]
+                    },
+                },
+            }
+        },
+    }
+
+    assert _extract_response_text(response) == "pong from wrapped task"
+
+
+def test_extract_response_text_v10_wrapped_message_shape():
+    response = {
+        "jsonrpc": "2.0",
+        "id": "req-1",
+        "result": {
+            "message": {
+                "parts": [
+                    {"text": "pong from wrapped message"},
+                ]
+            }
+        },
+    }
+
+    assert _extract_response_text(response) == "pong from wrapped message"

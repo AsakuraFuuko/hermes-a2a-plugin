@@ -6,29 +6,21 @@ import sys
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 
-def test_resolve_server_python_prefers_sdk_capable_fallback(tmp_path, monkeypatch):
+def test_resolve_server_python_prefers_current_runtime(tmp_path, monkeypatch):
     from a2a.storage import server
 
-    hermes_home = tmp_path / ".hermes"
-    fallback_python = hermes_home / "hermes-agent" / "venv" / "bin" / "python"
-    fallback_python.parent.mkdir(parents=True, exist_ok=True)
-    fallback_python.write_text("")
-    current_python = hermes_home / "current-python"
+    current_python = tmp_path / "current-python"
     current_python.write_text("")
-    alt_python = hermes_home / "hermes-agent" / ".venv" / "bin" / "python"
-    alt_python.parent.mkdir(parents=True, exist_ok=True)
-    alt_python.write_text("")
 
-    monkeypatch.setattr(server, "get_hermes_home_path", lambda: hermes_home)
     monkeypatch.setattr(server.sys, "executable", str(current_python))
     monkeypatch.delenv("HERMES_A2A_SERVER_PYTHON", raising=False)
     monkeypatch.setattr(
         server,
         "_python_supports_a2a_sdk",
-        lambda python_bin: python_bin == str(fallback_python),
+        lambda python_bin: python_bin == str(current_python),
     )
 
-    assert server.resolve_server_python() == str(fallback_python)
+    assert server.resolve_server_python() == str(current_python)
 
 
 def test_resolve_server_python_honors_env_override(tmp_path, monkeypatch):
@@ -51,6 +43,23 @@ def test_resolve_server_python_honors_env_override(tmp_path, monkeypatch):
     )
 
     assert server.resolve_server_python() == str(override_python)
+
+
+def test_candidate_server_pythons_only_exposes_override_and_current_runtime(
+    tmp_path, monkeypatch
+):
+    from a2a.storage import server
+
+    hermes_home = tmp_path / ".hermes"
+    current_python = hermes_home / "current-python"
+    current_python.parent.mkdir(parents=True, exist_ok=True)
+    current_python.write_text("")
+
+    monkeypatch.setattr(server, "get_hermes_home_path", lambda: hermes_home)
+    monkeypatch.setattr(server.sys, "executable", str(current_python))
+    monkeypatch.delenv("HERMES_A2A_SERVER_PYTHON", raising=False)
+
+    assert server._candidate_server_pythons() == [str(current_python)]
 
 
 def test_start_managed_server_uses_resolved_python(tmp_path, monkeypatch):

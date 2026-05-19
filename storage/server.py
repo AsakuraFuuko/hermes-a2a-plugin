@@ -40,13 +40,14 @@ def get_pid_file_path() -> Path:
 
 
 def _candidate_server_pythons() -> list[str]:
-    """Return plausible Python interpreters for the managed A2A server."""
-    hermes_home = get_hermes_home_path()
+    """Return preferred Python interpreters for the managed A2A server.
+
+    Plugin-managed startup should default to the current Hermes runtime. The
+    only supported fallback is an explicit user override.
+    """
     candidates = [
         os.environ.get("HERMES_A2A_SERVER_PYTHON", "").strip(),
         sys.executable,
-        str(hermes_home / "hermes-agent" / "venv" / "bin" / "python"),
-        str(hermes_home / "hermes-agent" / ".venv" / "bin" / "python"),
     ]
     resolved: list[str] = []
     for candidate in candidates:

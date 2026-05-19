@@ -1,21 +1,8 @@
 __pycache__/
-*.py[cod]
-*.pyo
-
+*.pyc
 .pytest_cache/
-.ruff_cache/
-.mypy_cache/
-.coverage
-htmlcov/
-
-*.log
-*.pid
-
-recovery/
-
-.env
-.env.*
-
-# Local plugin/runtime state
+.venv/
+venv/
 config.yaml
-.serena/
+recovery/
+logs/

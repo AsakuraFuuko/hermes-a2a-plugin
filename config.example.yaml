@@ -1,208 +1,26 @@
-# A2A Plugin Configuration Example
-# Copy this file to config.yaml and adjust local peers, tokens, and routing.
-#
-# Documentation: README.md
-# Schema: plugin.schema.yaml
-
-# ---------------------------------------------------------------------------
-# Plugin Enable/Disable
-# ---------------------------------------------------------------------------
-
 enabled: true
 
-
-# ---------------------------------------------------------------------------
-# A2A Peer Configurations
-# ---------------------------------------------------------------------------
-# Define external A2A agents that Hermes can call.
-#
-# Fields:
-#   - name: Unique identifier for this peer
-#   - url: A2A server URL (http:// or https://)
-#   - token_env: Environment variable containing auth token
-#   - capabilities: List of peer capabilities (optional)
-#   - auth: Direct auth config (optional, prefer token_env)
-
-peers:
-  - name: example-agent
-    url: http://127.0.0.1:18800
-    token_env: A2A_DEFAULT_TOKEN
-    capabilities:
-      - memory-core
-      - multi-agent-routing
-
-
-# ---------------------------------------------------------------------------
-# A2A Server Configuration (Inbound)
-# ---------------------------------------------------------------------------
-# Configure Hermes as an A2A server that external agents can call.
-#
-# Note: when Hermes gateway loads the A2A platform entry, the adapter's
-# connect() path will ensure the managed server is running. Outside gateway
-# runtime, start it manually with /a2a server start.
+peers: []
 
 server:
   enabled: true
-  port: 18802
   host: 0.0.0.0
+  port: 18802
   token_env: HERMES_A2A_TOKEN
-  timeout: 120
+  public_host: 127.0.0.1
+  public_base_url: ""
 
-
-# ---------------------------------------------------------------------------
-# A2A Runtime Configuration
-# ---------------------------------------------------------------------------
-# Independent runtime selection for inbound A2A execution.
-# If omitted, falls back to Hermes main model config.
-#
-# runtime:
-#   provider: openai-codex
-#   model: gpt-5.4
-#   api_key_env: OPENAI_API_KEY
-#   base_url: https://chatgpt.com/backend-api/codex
-#   api_mode: codex_responses
-
-runtime: {}
-
-
-# ---------------------------------------------------------------------------
-# Resilience Configuration
-# ---------------------------------------------------------------------------
-# Circuit breaker, health checks, and retry logic for fault tolerance.
-#
-# Bio-inspired design:
-#   - Circuit breaker: 4 states (CLOSED -> DESENSITIZED -> OPEN -> RECOVERING)
-#   - Inspired by receptor desensitization in cell signaling
-#   - Reference: Bhalla & Bhatt (2007) BMC Syst Biol 1:54
-
-resilience:
-  # Circuit Breaker - Prevents cascade failures
-  circuit_breaker:
-    enabled: true
-    failure_threshold: 5
-    reset_timeout_ms: 60000
-    soft_threshold: 3
-    desensitized_capacity: 0.5
-    recovery_rate_constant: 0.1
-
-  # Health Checks - Periodic peer probing
-  health_check:
-    enabled: true
-    interval_ms: 30000
-    timeout_ms: 5000
-
-  # Task Recovery - Persist and recover in-progress tasks
-  task_recovery:
-    enabled: true
-    recovery_dir: ~/.hermes/plugins/a2a/recovery
-    save_interval_seconds: 10
-    max_age_hours: 24
-    auto_recovery: true
-
-  # Retry with Exponential Backoff
-  retry:
-    enabled: true
-    max_retries: 3
-    base_delay_ms: 1000
-    max_delay_ms: 10000
-
-
-# ---------------------------------------------------------------------------
-# Routing Configuration
-# ---------------------------------------------------------------------------
-# Intelligent routing based on message content.
-#
-# Features:
-#   - Pattern matching (regex)
-#   - Tag matching
-#   - Skill matching
-#   - Priority-based evaluation
-#   - Bio-inspired Hill equation scoring (optional)
-
-routing:
-  default_peer: example-agent
-
-  # Routing rules evaluated by priority (higher first)
-  rules:
-    - name: example-status-query
-      match:
-        pattern: "(status|report|analysis|query)"
-      target:
-        peer: example-agent
-      priority: 10
-
-  # Bio-inspired Hill equation scoring (optional)
-  # When enabled, rules are scored instead of first-match-wins
-  # affinity:
-  #   hill_coefficient: 1.0
-  #   kd: 0.5
-  #   weights:
-  #     skills: 0.4
-  #     tags: 0.3
-  #     pattern: 0.2
-  #     success_rate: 0.1
-
-
-# ---------------------------------------------------------------------------
-# Storage Configuration
-# ---------------------------------------------------------------------------
-# Task persistence and cleanup.
-
-storage:
-  tasks_dir: ~/.hermes/a2a-tasks
-  task_ttl_hours: 24
-  cleanup_interval_minutes: 60
-
-
-# ---------------------------------------------------------------------------
-# Observability Configuration
-# ---------------------------------------------------------------------------
-# Audit logging and metrics for monitoring.
-
-observability:
-  # Audit log - Records all A2A requests
-  audit_log:
-    enabled: false
-    path: ~/.hermes/logs/a2a-audit.jsonl
-    max_size_mb: 10
-
-  # Metrics endpoint (Prometheus format)
-  metrics:
-    enabled: false
-    path: /a2a/metrics
-    auth: none
-
-
-# ---------------------------------------------------------------------------
-# Environment Variables Reference
-# ---------------------------------------------------------------------------
-#
-# Required:
-#   A2A_DEFAULT_TOKEN   - Token for calling external peers
-#   HERMES_A2A_TOKEN    - Token for inbound A2A auth
-#
-# Optional:
-#   HERMES_HOME         - Override Hermes home directory
-#
-# Set these in ~/.hermes/.env:
-#   A2A_DEFAULT_TOKEN=your-token-here
-#   HERMES_A2A_TOKEN=your-server-token-here
-
-
-# ---------------------------------------------------------------------------
-# Usage Examples
-# ---------------------------------------------------------------------------
-#
-# CLI Commands:
-#   hermes a2a config                         # Show current configuration
-#   hermes a2a peers                          # List configured peers
-#   hermes a2a add-peer <name> <url> [env]    # Add a peer
-#   hermes a2a remove-peer <name>             # Remove a peer
-#   hermes a2a server status                  # Check server status
-#   hermes a2a server start                   # Start A2A server
-#   hermes a2a server stop                    # Stop A2A server
-#
-# Slash Commands:
-#   /a2a config
-#   /a2a list-peers
-#   /a2a add-peer <name> <url> [token_env]
+runtime:
+  provider: ""
+  model: ""
+  api_key_env: ""
+  base_url: ""
+  api_mode: ""
+  session_id_prefix: a2a-inbound
+  use_main_toolsets: true
+  platform_tool_key: api_server
+  enabled_toolsets: []
+  disabled_toolsets: []
+  skip_memory: false
+  skip_context_files: false
+  max_iterations: 90

@@ -1,86 +1,15 @@
 name: a2a
-version: 2.3.0
-description: Native A2A v1 with v0.3 compatibility — multi-peer management, embedded A2A server, call external agents
+version: 3.0.0
+description: Hermes A2A plugin on official SDK.
 author: A2A Plugin contributors
-updated: 2026-04-17
 kind: platform
 
 provides_tools:
   - call_a2a_agent
   - discover_agent_card
-
-provides_skills:
-  - a2a-agent-calling
+  - get_task_status
+  - cancel_task
+  - list_tasks
 
 provides_commands:
-  - a2a peers
-  - a2a list-peers
-  - a2a add-peer
-  - a2a remove-peer
-  - a2a config
-  - a2a server start|stop|restart|status
-  - a2a help
-
-requires_env:
-  - name: A2A_DEFAULT_TOKEN
-    description: Default Bearer token for calling A2A agents
-    secret: true
-    required: false
-
-  - name: HERMES_A2A_TOKEN
-    description: Bearer token for inbound A2A auth (A2A Server)
-    secret: true
-    required: false
-
-config_files:
-  - path: ~/.hermes/plugins/a2a/config.yaml
-    description: A2A Plugin configuration (peers, server, resilience, routing)
-    required: false
-
-features:
-  - Single config file (config.yaml) for all settings
-  - Embedded A2A Server (managed mode)
-  - Agent Card discovery
-  - Peer health checks
-  - Task recovery support
-  - Token masking for security
-
-version_history:
-  - version: 2.3.0
-    date: 2026-04-17
-    changes:
-      - Unified configuration to config.yaml (removed a2a_peers.yaml)
-      - Removed hermes self-referencing peer
-      - Updated peer health check
-      - Added task recovery support
-
-  - version: 2.2.0
-    date: 2026-04-17
-    changes:
-      - Added utils.py for shared utilities
-      - Unified logging across all modules
-      - Improved configuration management
-      - Enhanced error handling
-      - Added type hints throughout
-      - Reduced code duplication by 60%
-
-  - version: 2.1.0
-    date: 2026-04-17
-    changes:
-      - Integrated A2A Server into plugin
-      - Added server management commands
-      - Managed mode support
-
-  - version: 2.0.0
-    date: 2026-04-16
-    changes:
-      - Multi-peer management
-      - peer_name parameter support
-      - Peer configuration file
-
-  - version: 1.0.0
-    date: 2026-04-16
-    changes:
-      - Initial release
-      - call_a2a_agent tool
-      - Native A2A v1 protocol support with built-in v0.3 compatibility
+  - a2a

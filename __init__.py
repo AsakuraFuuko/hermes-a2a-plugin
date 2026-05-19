@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import httpx
+from google.protobuf import json_format
 from starlette.applications import Starlette
 from starlette.routing import BaseRoute
 
@@ -46,18 +47,21 @@ from a2a.types import (
     AgentCard,
     AgentInterface,
     AgentSkill,
+    CancelTaskRequest,
+    GetTaskRequest,
     Message,
+    ListTasksRequest,
     Part,
     Role,
+    SubscribeToTaskRequest,
     Task,
     TaskState,
     TaskStatus,
 )
 
 try:
-    from a2a.types.a2a_pb2 import GetTaskRequest, SendMessageConfiguration
+    from a2a.types.a2a_pb2 import SendMessageConfiguration
 except ImportError:
-    GetTaskRequest = None  # type: ignore[assignment]
     SendMessageConfiguration = None  # type: ignore[assignment]
 from gateway.config import PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
@@ -440,6 +444,12 @@ def _task_identifier(task: Any) -> str:
     return str(getattr(task, "id", "") or "").strip()
 
 
+def _task_context_id(task: Any) -> str:
+    if task is None:
+        return ""
+    return str(getattr(task, "context_id", "") or "").strip()
+
+
 def _task_status_state(task: Any) -> Any:
     if task is None:
         return None
@@ -472,6 +482,79 @@ def _collect_task_result_text(task: Any) -> list[str]:
     return [text for text in texts if text]
 
 
+def _task_to_dict(task: Any) -> dict[str, Any]:
+    if task is None:
+        return {}
+    if hasattr(task, "SerializeToString") and hasattr(task, "DESCRIPTOR"):
+        try:
+            return json_format.MessageToDict(task, preserving_proto_field_name=True)
+        except Exception:
+            pass
+    if hasattr(task, "model_dump"):
+        try:
+            dumped = task.model_dump(by_alias=True)
+            if isinstance(dumped, dict):
+                return dumped
+        except Exception:
+            pass
+    return {
+        "id": _task_identifier(task),
+        "context_id": _task_context_id(task),
+        "status": {
+            "state": _task_state_name(_task_status_state(task)),
+            "texts": _extract_message_text(getattr(getattr(task, "status", None), "message", None)),
+        },
+        "artifact_texts": _collect_task_result_text(task),
+        "history_texts": _task_history_text(task),
+    }
+
+
+def _list_tasks_response_to_dict(response: Any) -> dict[str, Any]:
+    if response is None:
+        return {"tasks": []}
+    if hasattr(response, "SerializeToString") and hasattr(response, "DESCRIPTOR"):
+        try:
+            return json_format.MessageToDict(response, preserving_proto_field_name=True)
+        except Exception:
+            pass
+    tasks = getattr(response, "tasks", []) or []
+    return {
+        "tasks": [_task_to_dict(task) for task in tasks],
+        "next_page_token": str(getattr(response, "next_page_token", "") or ""),
+        "page_size": int(getattr(response, "page_size", 0) or 0),
+        "total_size": int(getattr(response, "total_size", 0) or 0),
+    }
+
+
+def _serialize_result(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+
+def _run_sync_or_async(coro_factory) -> Any:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro_factory())
+
+    result: dict[str, Any] = {}
+    error: list[BaseException] = []
+    done = threading.Event()
+
+    def _runner() -> None:
+        try:
+            result["value"] = asyncio.run(coro_factory())
+        except BaseException as exc:  # pragma: no cover - propagated to caller
+            error.append(exc)
+        finally:
+            done.set()
+
+    threading.Thread(target=_runner, daemon=True).start()
+    done.wait()
+    if error:
+        raise error[0]
+    return result.get("value")
+
+
 async def _poll_task_until_terminal(
     client: Any,
     task_id: str,
@@ -493,6 +576,56 @@ async def _poll_task_until_terminal(
         if _is_terminal_task_state(_task_status_state(task)):
             return task
         await asyncio.sleep(poll_interval)
+
+
+async def _build_outbound_client(agent_address: str, token: str = "") -> Any:
+    headers = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    httpx_client = httpx.AsyncClient(timeout=_outbound_client_timeout_seconds(), headers=headers)
+    resolver = A2ACardResolver(httpx_client, agent_address.rstrip("/"))
+    card = await resolver.get_agent_card()
+    factory = ClientFactory(
+        ClientConfig(
+            httpx_client=httpx_client,
+            streaming=True,
+            polling=True,
+        )
+    )
+    return httpx_client, factory.create(card)
+
+
+async def _call_task_method(agent_address: str, token: str, method: str, request: Any) -> Any:
+    httpx_client, client = await _build_outbound_client(agent_address, token)
+    try:
+        return await getattr(client, method)(request)
+    finally:
+        close = getattr(client, "close", None)
+        if callable(close):
+            with contextlib.suppress(Exception):
+                await close()
+        await httpx_client.aclose()
+
+
+def _resolve_peer_agent_address(peer_name: str) -> str:
+    if not peer_name:
+        return ""
+    for peer in (_load_config().get("peers") or []):
+        if isinstance(peer, dict) and str(peer.get("name", "")).strip() == peer_name:
+            return str(peer.get("url") or "").strip()
+    return ""
+
+
+def _resolve_peer_token(peer_name: str) -> str:
+    if not peer_name:
+        return ""
+    for peer in (_load_config().get("peers") or []):
+        if isinstance(peer, dict) and str(peer.get("name", "")).strip() == peer_name:
+            env_name = str(peer.get("token_env") or "").strip()
+            if env_name:
+                return str(os.getenv(env_name, "")).strip()
+            break
+    return ""
 
 
 class _HermesA2AExecutor(AgentExecutor):
@@ -676,6 +809,96 @@ def _register_tooldiscover(ctx) -> None:
     )
 
 
+def _task_tool_schema(name: str, description: str, properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+    schema: dict[str, Any] = {
+        "name": name,
+        "description": description,
+        "parameters": {
+            "type": "object",
+            "properties": properties,
+        },
+    }
+    if required:
+        schema["parameters"]["required"] = required
+    return schema
+
+
+def _register_task_tools(ctx) -> None:
+    ctx.register_tool(
+        name="get_task_status",
+        toolset="a2a",
+        schema=_task_tool_schema(
+            "get_task_status",
+            "Fetch the current status of a remote A2A task.",
+            {
+                "peer_name": {"type": "string"},
+                "agent_address": {"type": "string"},
+                "task_id": {"type": "string"},
+                "token": {"type": "string"},
+            },
+            ["task_id"],
+        ),
+        handler=get_task_status,
+        description="Get a remote A2A task status.",
+    )
+    ctx.register_tool(
+        name="cancel_task",
+        toolset="a2a",
+        schema=_task_tool_schema(
+            "cancel_task",
+            "Cancel a remote A2A task.",
+            {
+                "peer_name": {"type": "string"},
+                "agent_address": {"type": "string"},
+                "task_id": {"type": "string"},
+                "token": {"type": "string"},
+            },
+            ["task_id"],
+        ),
+        handler=cancel_task,
+        description="Cancel a remote A2A task.",
+    )
+    ctx.register_tool(
+        name="list_tasks",
+        toolset="a2a",
+        schema=_task_tool_schema(
+            "list_tasks",
+            "List remote A2A tasks.",
+            {
+                "peer_name": {"type": "string"},
+                "agent_address": {"type": "string"},
+                "context_id": {"type": "string"},
+                "status": {"type": "string"},
+                "page_size": {"type": "integer"},
+                "page_token": {"type": "string"},
+                "history_length": {"type": "integer"},
+                "status_timestamp_after": {"type": "string"},
+                "include_artifacts": {"type": "boolean"},
+                "token": {"type": "string"},
+            },
+        ),
+        handler=list_tasks,
+        description="List remote A2A tasks.",
+    )
+    ctx.register_tool(
+        name="subscribe_to_task",
+        toolset="a2a",
+        schema=_task_tool_schema(
+            "subscribe_to_task",
+            "Subscribe to updates for a remote A2A task.",
+            {
+                "peer_name": {"type": "string"},
+                "agent_address": {"type": "string"},
+                "task_id": {"type": "string"},
+                "token": {"type": "string"},
+            },
+            ["task_id"],
+        ),
+        handler=subscribe_to_task,
+        description="Subscribe to remote A2A task updates.",
+    )
+
+
 def discover_agent_card(args: dict, **_: Any) -> str:
     agent_address = str(args.get("agent_address") or "").strip()
     if not agent_address:
@@ -688,48 +911,160 @@ def discover_agent_card(args: dict, **_: Any) -> str:
         return json.dumps({"success": False, "error": str(exc)})
 
 
+def _resolve_task_target(args: dict) -> tuple[str, str, str]:
+    agent_address = str(args.get("agent_address") or "").strip()
+    peer_name = str(args.get("peer_name") or "").strip()
+    if not agent_address:
+        agent_address = _resolve_peer_agent_address(peer_name)
+    token = str(args.get("token") or "").strip() or _resolve_peer_token(peer_name) or str(os.getenv("A2A_DEFAULT_TOKEN", "")).strip()
+    return agent_address, token, peer_name
+
+
+def _coerce_timestamp_value(value: Any) -> Any:
+    if value in (None, ""):
+        return None
+    if not isinstance(value, str):
+        return value
+    try:
+        from datetime import datetime, timezone
+
+        text = value.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        return datetime.fromisoformat(text)
+    except Exception:
+        return value
+
+
+def get_task_status(args: dict, **_: Any) -> str:
+    task_id = str(args.get("task_id") or "").strip()
+    if not task_id:
+        return _serialize_result({"success": False, "error": "task_id is required"})
+    agent_address, token, _peer_name = _resolve_task_target(args)
+    if not agent_address:
+        return _serialize_result({"success": False, "error": "agent_address (or peer_name) is required"})
+
+    async def _run() -> dict[str, Any]:
+        if _PROTOBUF_SDK:
+            task = await _call_task_method(agent_address, token, "get_task", GetTaskRequest(id=task_id))
+        else:
+            task = await _call_task_method(agent_address, token, "get_task", {"id": task_id})
+        return {"success": True, "agent_address": agent_address, "task": _task_to_dict(task)}
+
+    try:
+        return _serialize_result(_run_sync_or_async(_run))
+    except Exception as exc:
+        return _serialize_result({"success": False, "error": str(exc), "agent_address": agent_address, "task_id": task_id})
+
+
+def cancel_task(args: dict, **_: Any) -> str:
+    task_id = str(args.get("task_id") or "").strip()
+    if not task_id:
+        return _serialize_result({"success": False, "error": "task_id is required"})
+    agent_address, token, _peer_name = _resolve_task_target(args)
+    if not agent_address:
+        return _serialize_result({"success": False, "error": "agent_address (or peer_name) is required"})
+
+    async def _run() -> dict[str, Any]:
+        if _PROTOBUF_SDK:
+            task = await _call_task_method(agent_address, token, "cancel_task", CancelTaskRequest(id=task_id))
+        else:
+            task = await _call_task_method(agent_address, token, "cancel_task", {"id": task_id})
+        return {"success": True, "agent_address": agent_address, "task": _task_to_dict(task)}
+
+    try:
+        return _serialize_result(_run_sync_or_async(_run))
+    except Exception as exc:
+        return _serialize_result({"success": False, "error": str(exc), "agent_address": agent_address, "task_id": task_id})
+
+
+def list_tasks(args: dict, **_: Any) -> str:
+    agent_address, token, _peer_name = _resolve_task_target(args)
+    if not agent_address:
+        return _serialize_result({"success": False, "error": "agent_address (or peer_name) is required"})
+
+    kwargs: dict[str, Any] = {}
+    for key in ("context_id", "status", "page_size", "page_token", "history_length", "status_timestamp_after", "include_artifacts"):
+        value = args.get(key)
+        if value not in (None, ""):
+            if key == "status_timestamp_after":
+                value = _coerce_timestamp_value(value)
+            kwargs[key] = value
+
+    async def _run() -> dict[str, Any]:
+        request = ListTasksRequest(**kwargs)
+        response = await _call_task_method(agent_address, token, "list_tasks", request)
+        return {"success": True, "agent_address": agent_address, "tasks": _list_tasks_response_to_dict(response)}
+
+    try:
+        return _serialize_result(_run_sync_or_async(_run))
+    except Exception as exc:
+        return _serialize_result({"success": False, "error": str(exc), "agent_address": agent_address})
+
+
+def subscribe_to_task(args: dict, **_: Any) -> str:
+    task_id = str(args.get("task_id") or "").strip()
+    if not task_id:
+        return _serialize_result({"success": False, "error": "task_id is required"})
+    agent_address, token, _peer_name = _resolve_task_target(args)
+    if not agent_address:
+        return _serialize_result({"success": False, "error": "agent_address (or peer_name) is required"})
+
+    async def _run() -> dict[str, Any]:
+        httpx_client, client = await _build_outbound_client(agent_address, token)
+        try:
+            request = SubscribeToTaskRequest(id=task_id)
+            texts: list[str] = []
+            latest_task: Any | None = None
+            async for event in client.subscribe(request):
+                texts.extend(_collect_client_event_text(event))
+                event_task = _extract_task_from_event(event)
+                if event_task is not None:
+                    latest_task = event_task
+            payload: dict[str, Any] = {
+                "success": True,
+                "agent_address": agent_address,
+                "task_id": task_id,
+                "events": texts,
+            }
+            if latest_task is not None:
+                payload["task"] = _task_to_dict(latest_task)
+            return payload
+        finally:
+            close = getattr(client, "close", None)
+            if callable(close):
+                with contextlib.suppress(Exception):
+                    await close()
+            await httpx_client.aclose()
+
+    try:
+        return _serialize_result(_run_sync_or_async(_run))
+    except Exception as exc:
+        return _serialize_result({"success": False, "error": str(exc), "agent_address": agent_address, "task_id": task_id})
+
+
 def call_a2a_agent(args: dict, **_: Any) -> str:
     agent_address = str(args.get("agent_address") or "").strip()
     peer_name = str(args.get("peer_name") or "").strip()
     task_query = str(args.get("task_query") or "").strip()
-    if not agent_address and peer_name:
-        for peer in (_load_config().get("peers") or []):
-            if isinstance(peer, dict) and str(peer.get("name", "")).strip() == peer_name:
-                agent_address = str(peer.get("url") or "").strip()
-                break
+    if not agent_address:
+        agent_address = _resolve_peer_agent_address(peer_name)
     if not agent_address:
         return json.dumps({"success": False, "error": "agent_address (or peer_name) is required"})
     if not task_query:
         return json.dumps({"success": False, "error": "task_query is required"})
     token = str(args.get("token") or "").strip()
-    if not token and peer_name:
-        for peer in (_load_config().get("peers") or []):
-            if isinstance(peer, dict) and str(peer.get("name", "")).strip() == peer_name:
-                env_name = str(peer.get("token_env") or "").strip()
-                if env_name:
-                    token = str(os.getenv(env_name, "")).strip()
-                break
+    if not token:
+        token = _resolve_peer_token(peer_name)
     if not token:
         token = str(os.getenv("A2A_DEFAULT_TOKEN", "")).strip()
 
     async def _run() -> dict[str, Any]:
-        headers = {}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
         client_timeout = _outbound_client_timeout_seconds()
         poll_interval = _outbound_poll_interval_seconds()
         deadline = time.monotonic() + client_timeout
-        async with httpx.AsyncClient(timeout=client_timeout, headers=headers) as httpx_client:
-            resolver = A2ACardResolver(httpx_client, agent_address.rstrip("/"))
-            card = await resolver.get_agent_card()
-            factory = ClientFactory(
-                ClientConfig(
-                    httpx_client=httpx_client,
-                    streaming=False,
-                    polling=True,
-                )
-            )
-            client = factory.create(card)
+        httpx_client, client = await _build_outbound_client(agent_address, token)
+        try:
             if _PROTOBUF_SDK:
                 from a2a.types.a2a_pb2 import SendMessageRequest
 
@@ -739,10 +1074,7 @@ def call_a2a_agent(args: dict, **_: Any) -> str:
                     parts=[Part(text=task_query)],
                 )
                 configuration = SendMessageConfiguration(return_immediately=True)
-                request = SendMessageRequest(
-                    message=message,
-                    configuration=configuration,
-                )
+                request = SendMessageRequest(message=message, configuration=configuration)
             else:
                 message = Message(
                     role=Role.user,
@@ -773,11 +1105,17 @@ def call_a2a_agent(args: dict, **_: Any) -> str:
                 "agent_address": agent_address,
                 "response": "\n".join(dict.fromkeys(t for t in texts if t)).strip(),
             }
+        finally:
+            close = getattr(client, "close", None)
+            if callable(close):
+                with contextlib.suppress(Exception):
+                    await close()
+            await httpx_client.aclose()
 
     try:
-        return json.dumps(asyncio.run(_run()))
+        return _serialize_result(_run_sync_or_async(_run))
     except Exception as exc:
-        return json.dumps({"success": False, "error": str(exc), "agent_address": agent_address})
+        return _serialize_result({"success": False, "error": str(exc), "agent_address": agent_address})
 
 
 def _a2a_command(raw_args: str) -> str:
@@ -836,12 +1174,17 @@ def register(ctx) -> None:
         description="Call an A2A agent.",
     )
     _register_tooldiscover(ctx)
+    _register_task_tools(ctx)
     ctx.register_command("a2a", _a2a_command, description="A2A status and peers")
     ctx.register_skill("a2a-agent-calling", _skill_path(), "Hermes A2A calling guide")
 
 
 __all__ = [
     "call_a2a_agent",
+    "cancel_task",
     "discover_agent_card",
+    "get_task_status",
+    "list_tasks",
     "register",
+    "subscribe_to_task",
 ]

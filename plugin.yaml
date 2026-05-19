@@ -7,6 +7,10 @@ kind: platform
 provides_tools:
   - discover_agent_card
   - call_a2a_agent
+  - get_task_status
+  - cancel_task
+  - list_tasks
+  - subscribe_to_task
 
 provides_commands:
   - a2a

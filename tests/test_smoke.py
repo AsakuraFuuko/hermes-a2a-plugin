@@ -90,10 +90,29 @@ def test_register_and_build_app():
     mod.register(ctx)
 
     assert len(ctx.platforms) == 1
-    assert len(ctx.tools) == 2
+    assert len(ctx.tools) == 6
     assert len(ctx.commands) == 1
     assert len(ctx.skills) == 1
     assert mod.build_app() is not None
+
+
+def test_task_tools_return_json():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class FakeTask:
+        id = "t1"
+        context_id = "c1"
+        status = None
+        artifacts = []
+        history = []
+
+    assert mod._task_to_dict(FakeTask())["id"] == "t1"
+    assert mod._list_tasks_response_to_dict(type("Resp", (), {"tasks": [FakeTask()], "next_page_token": "", "page_size": 1, "total_size": 1})())["total_size"] == 1
 
 
 def test_adapter_reuses_existing_server():

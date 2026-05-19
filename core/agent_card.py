@@ -10,23 +10,17 @@ def detect_protocol_version(card: dict[str, Any]) -> str:
     if not isinstance(card, dict):
         return ""
 
+    for collection_name in ("supportedInterfaces", "additionalInterfaces"):
+        for iface in card.get(collection_name) or []:
+            if not isinstance(iface, dict):
+                continue
+            version = str(iface.get("protocolVersion") or "").strip()
+            if version:
+                return version
+
     direct = str(card.get("protocolVersion") or "").strip()
     if direct:
         return direct
-
-    for iface in card.get("additionalInterfaces") or []:
-        if not isinstance(iface, dict):
-            continue
-        version = str(iface.get("protocolVersion") or "").strip()
-        if version:
-            return version
-
-    for iface in card.get("supportedInterfaces") or []:
-        if not isinstance(iface, dict):
-            continue
-        version = str(iface.get("protocolVersion") or "").strip()
-        if version:
-            return version
 
     return ""
 

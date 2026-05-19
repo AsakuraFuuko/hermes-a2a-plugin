@@ -21,7 +21,10 @@ def test_build_agent_card_spec_defaults(monkeypatch):
     assert card["preferredTransport"] == "JSONRPC"
     assert card["supportsAuthenticatedExtendedCard"] is True
     assert card["supportedInterfaces"][0]["protocolVersion"] == "1.0.0"
+    assert card["supportedInterfaces"][1]["protocolVersion"] == "0.3.0"
+    assert len(card["supportedInterfaces"]) == 2
     assert card["additionalInterfaces"][0]["transport"] == "JSONRPC"
+    assert card["additionalInterfaces"][0]["protocolVersion"] == "0.3.0"
     assert card["supportedInterfaces"][0]["url"] == card["url"]
     assert card["capabilities"]["streaming"] is True
     assert len(card["skills"]) >= 5
@@ -38,3 +41,4 @@ def test_build_agent_card_spec_honors_env_overrides(monkeypatch):
     assert card["protocolVersion"] == "0.3.0"
     assert [skill["id"] for skill in card["skills"]] == ["coding", "terminal"]
     assert card["supportedInterfaces"][0]["protocolVersion"] == "0.3.0"
+    assert len(card["supportedInterfaces"]) == 1

@@ -76,6 +76,27 @@ def test_normalize_agent_card_v10_supported_interfaces_shape():
     assert normalized["interfaces"][1]["transport"] == "SSE"
 
 
+def test_detect_protocol_version_prefers_supported_interfaces_over_compat_top_level():
+    card = {
+        "protocolVersion": "0.3.0",
+        "url": "http://127.0.0.1:18802/a2a/jsonrpc",
+        "supportedInterfaces": [
+            {
+                "url": "http://127.0.0.1:18802/a2a/jsonrpc",
+                "transport": "JSONRPC",
+                "protocolVersion": "1.0.0",
+            },
+            {
+                "url": "http://127.0.0.1:18802/a2a/jsonrpc",
+                "transport": "JSONRPC",
+                "protocolVersion": "0.3.0",
+            },
+        ],
+    }
+
+    assert detect_protocol_version(card) == "1.0.0"
+
+
 def test_resolve_jsonrpc_endpoint_prefers_card_url():
     card = {
         "supportedInterfaces": [

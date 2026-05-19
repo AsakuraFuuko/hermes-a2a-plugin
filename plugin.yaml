@@ -1,6 +1,6 @@
 name: a2a
 version: 2.3.0
-description: A2A v0.3.0 interoperability — multi-peer management, embedded A2A server, call external agents
+description: Native A2A v1 with v0.3 compatibility — multi-peer management, embedded A2A server, call external agents
 author: A2A Plugin contributors
 updated: 2026-04-17
 kind: platform
@@ -83,4 +83,4 @@ version_history:
     changes:
       - Initial release
       - call_a2a_agent tool
-      - A2A v0.3.0 protocol support
+      - Native A2A v1 protocol support with built-in v0.3 compatibility

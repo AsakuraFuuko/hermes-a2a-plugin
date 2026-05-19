@@ -58,6 +58,35 @@ def build_agent_card_spec(port: int, host: str) -> dict[str, Any]:
 
     base_url = f"http://{host}:{port}"
     jsonrpc_url = f"{base_url}/a2a/jsonrpc"
+    v1_protocol_version = protocol_version
+    legacy_protocol_version = "0.3.0"
+    supported_interfaces = [
+        {
+            "url": jsonrpc_url,
+            "protocol_binding": "JSONRPC",
+            "protocol_version": v1_protocol_version,
+        }
+    ]
+    legacy_supported_interface = {
+        "url": jsonrpc_url,
+        "protocol_binding": "JSONRPC",
+        "protocol_version": legacy_protocol_version,
+    }
+    if legacy_protocol_version != v1_protocol_version:
+        supported_interfaces.append(legacy_supported_interface)
+
+    supported_interfaces_legacy = [
+        {
+            "url": iface["url"],
+            "transport": iface["protocol_binding"],
+            "protocolVersion": iface["protocol_version"],
+        }
+        for iface in supported_interfaces
+    ]
+
+    additional_interfaces = [
+        iface for iface in supported_interfaces_legacy if iface["protocolVersion"] == legacy_protocol_version
+    ]
 
     return {
         "name": agent_name,
@@ -66,24 +95,15 @@ def build_agent_card_spec(port: int, host: str) -> dict[str, Any]:
             "Supports tools, file operations, web search, terminal commands, and more. "
             "Connect via A2A for bidirectional agent-to-agent communication."
         ),
-        "url": jsonrpc_url,
         "version": "1.0",
         "protocolVersion": protocol_version,
         "supportsAuthenticatedExtendedCard": True,
         "preferredTransport": "JSONRPC",
-        "additionalInterfaces": [
-            {
-                "url": jsonrpc_url,
-                "transport": "JSONRPC",
-            }
-        ],
-        "supportedInterfaces": [
-            {
-                "url": jsonrpc_url,
-                "transport": "JSONRPC",
-                "protocolVersion": protocol_version,
-            }
-        ],
+        "protocol_version": protocol_version,
+        "url": jsonrpc_url,
+        "additionalInterfaces": additional_interfaces,
+        "supported_interfaces": supported_interfaces,
+        "supportedInterfaces": supported_interfaces_legacy,
         "defaultInputModes": ["text/plain"],
         "defaultOutputModes": ["text/plain"],
         "provider": {
@@ -95,6 +115,8 @@ def build_agent_card_spec(port: int, host: str) -> dict[str, Any]:
             "streaming": True,
             "pushNotifications": False,
             "stateTransitionHistory": True,
+            "push_notifications": False,
+            "extended_agent_card": True,
         },
     }
 

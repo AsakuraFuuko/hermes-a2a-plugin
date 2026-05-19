@@ -1,6 +1,7 @@
 """Tests for config-first health/recovery/audit factories."""
 
 from pathlib import Path
+import logging
 import sys
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
@@ -69,6 +70,36 @@ def test_create_recovery_manager_env_fallback(monkeypatch, tmp_path):
     assert manager is not None
     assert manager.config.recovery_dir == str(tmp_path / "env-recovery")
     assert manager.config.save_interval_seconds == 17.0
+
+
+def test_recovery_manager_start_does_not_duplicate_started_log(caplog, tmp_path):
+    """manager.start() 不应重复打印 started，server 负责那条总括日志。"""
+    manager = create_recovery_manager(
+        TaskRecoveryPolicyConfig(
+            enabled=True,
+            recovery_dir=str(tmp_path / "recovery"),
+            save_interval_seconds=3.0,
+            max_age_hours=12.0,
+            auto_recovery=False,
+        )
+    )
+
+    assert manager is not None
+
+    with caplog.at_level(logging.INFO, logger="a2a-plugin.resilience.task-recovery"):
+        import asyncio
+
+        async def _run():
+            manager.start()
+            await asyncio.sleep(0)
+            manager.stop()
+            await asyncio.sleep(0)
+
+        asyncio.run(_run())
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert "Task recovery manager started" not in messages
+    assert "Task recovery save loop started (interval=3s)" in messages
 
 
 def test_get_audit_logger_prefers_plugin_config(monkeypatch, tmp_path):

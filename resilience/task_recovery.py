@@ -327,7 +327,6 @@ class TaskRecoveryManager:
 
         self._running = True
         self._save_task = asyncio.create_task(self._run_save_loop())
-        logger.info("Task recovery manager started")
 
     def stop(self) -> None:
         """Stop the recovery manager."""

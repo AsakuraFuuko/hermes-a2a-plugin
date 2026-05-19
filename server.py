@@ -1230,6 +1230,7 @@ def _build_agent_card(port: int, host: str) -> AgentCard:
 async def main(port: int, host: str, token: Optional[str]):
     """Start the Hermes A2A Server."""
     import uvicorn
+    from contextlib import asynccontextmanager
     from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse
     from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -1324,7 +1325,35 @@ async def main(port: int, host: str, token: Optional[str]):
         agent_card=agent_card,
         extended_agent_card=agent_card,
     )
-    fastapi_app = FastAPI()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            logger.info("Shutting down Hermes A2A Server...")
+
+            if health_checker:
+                logger.info("Stopping peer health checker...")
+                health_checker.stop()
+
+            if recovery_manager:
+                logger.info("Stopping task recovery manager...")
+                recovery_manager.stop()
+
+            try:
+                executor.shutdown()
+                logger.info("Agent executor stopped")
+            except Exception as e:
+                logger.warning("Error stopping agent executor: %s", e)
+
+            try:
+                if _close_plugin_http_client():
+                    logger.info("HTTP client closed")
+            except Exception as e:
+                logger.warning("Error closing HTTP client: %s", e)
+
+    fastapi_app = FastAPI(lifespan=lifespan)
     for route in create_jsonrpc_routes(
         http_handler,
         "/a2a/jsonrpc",
@@ -1472,33 +1501,6 @@ async def main(port: int, host: str, token: Optional[str]):
             remaining = _rate_limiter.get_remaining(client_id)
             response.headers["X-RateLimit-Remaining"] = str(remaining)
             return response
-
-    @fastapi_app.on_event("shutdown")
-    async def shutdown_event():
-        """Graceful shutdown: clean up HTTP client connections, health checker, and recovery manager."""
-        logger.info("Shutting down Hermes A2A Server...")
-
-        # Stop health checker
-        if health_checker:
-            logger.info("Stopping peer health checker...")
-            health_checker.stop()
-
-        # Stop recovery manager (saves all checkpoints)
-        if recovery_manager:
-            logger.info("Stopping task recovery manager...")
-            recovery_manager.stop()
-
-        try:
-            executor.shutdown()
-            logger.info("Agent executor stopped")
-        except Exception as e:
-            logger.warning("Error stopping agent executor: %s", e)
-
-        try:
-            if _close_plugin_http_client():
-                logger.info("HTTP client closed")
-        except Exception as e:
-            logger.warning("Error closing HTTP client: %s", e)
 
     logger.info("Starting Hermes A2A Server on %s:%d", host, port)
     logger.info("A2A JSON-RPC endpoint: http://%s:%d/a2a/jsonrpc", host, port)

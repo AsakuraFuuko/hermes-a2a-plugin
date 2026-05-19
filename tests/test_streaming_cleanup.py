@@ -32,3 +32,11 @@ def test_server_remains_canonical_streaming_implementation():
     assert "TaskStatusUpdateEvent" in content
     assert "delta_queue" in content
     assert "streaming/sse_handler.py" not in content
+
+
+def test_server_uses_lifespan_shutdown_instead_of_on_event():
+    content = SERVER_FILE.read_text()
+
+    assert "asynccontextmanager" in content
+    assert "FastAPI(lifespan=lifespan)" in content
+    assert '@fastapi_app.on_event("shutdown")' not in content

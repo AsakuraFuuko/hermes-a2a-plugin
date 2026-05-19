@@ -26,6 +26,7 @@ The live suite covers:
 
 - agent card reachability and `pushNotifications=true`
 - real task creation and task tools
+- `cancel_task` against a temporary slow A2A server
 - `subscribe_to_task` event streaming
 - `call_a2a_agent` end-to-end response polling
 - real push notification callback delivery to a local HTTP endpoint

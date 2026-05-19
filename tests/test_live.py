@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import http.server
 import importlib.util
@@ -14,6 +15,9 @@ from pathlib import Path
 
 import httpx
 import pytest
+import uvicorn
+
+from starlette.applications import Starlette
 
 
 LIVE = os.environ.get("HERMES_A2A_LIVE_TESTS") == "1"
@@ -94,6 +98,109 @@ class _PushCallbackServer:
                 return list(self._events)
             time.sleep(0.1)
         return list(self._events)
+
+
+class _TemporarySlowA2AServer:
+    def __init__(self) -> None:
+        self.url = "http://127.0.0.1:18912"
+        self._thread: threading.Thread | None = None
+        self._server = None
+        self._cancelled = threading.Event()
+
+    def _build_app(self):
+        from a2a.server.agent_execution import AgentExecutor, RequestContext
+        from a2a.server.events import EventQueue
+        from a2a.server.request_handlers import DefaultRequestHandler
+        from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes
+        from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
+        from a2a.server.tasks.task_updater import TaskUpdater
+        from a2a.types import AgentCard, Part, Task, TaskState, TaskStatus
+
+        class _SlowExecutor(AgentExecutor):
+            async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
+                task_id = context.task_id or str(uuid.uuid4())
+                context_id = context.context_id or str(uuid.uuid4())
+                await event_queue.enqueue_event(
+                    Task(
+                        id=task_id,
+                        context_id=context_id,
+                        status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+                        history=[context.message] if context.message is not None else [],
+                    )
+                )
+                updater = TaskUpdater(event_queue=event_queue, task_id=task_id, context_id=context_id)
+                await updater.start_work(message=updater.new_agent_message([Part(text="Working...")]))
+                try:
+                    await asyncio.sleep(30)
+                    await updater.add_artifact(
+                        parts=[Part(text="SLOW_DONE")],
+                        name="response",
+                        last_chunk=True,
+                    )
+                    await updater.complete()
+                except asyncio.CancelledError:
+                    raise
+
+            async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
+                self_outer._cancelled.set()
+                updater = TaskUpdater(
+                    event_queue=event_queue,
+                    task_id=context.task_id or "",
+                    context_id=context.context_id or "",
+                )
+                await updater.cancel(message=updater.new_agent_message([Part(text="Canceled")]))
+
+        self_outer = self
+        card = AgentCard(
+            name="Hermes Slow A2A",
+            description="Temporary slow A2A server for cancel_task live regression.",
+            version="1.0.0",
+        )
+        card.capabilities.streaming = True
+        card.capabilities.push_notifications = False
+        card.default_input_modes.append("text")
+        card.default_output_modes.extend(["text", "task-status"])
+        card.supported_interfaces.add(
+            url=f"{self.url}/a2a/jsonrpc",
+            protocol_binding="JSONRPC",
+            protocol_version="1.0.0",
+        )
+        handler = DefaultRequestHandler(
+            agent_executor=_SlowExecutor(),
+            task_store=InMemoryTaskStore(),
+            agent_card=card,
+        )
+        routes = []
+        routes.extend(create_agent_card_routes(card, card_url="/.well-known/agent-card.json"))
+        routes.extend(create_jsonrpc_routes(handler, rpc_url="/a2a/jsonrpc"))
+        return Starlette(routes=routes)
+
+    def __enter__(self):
+        app = self._build_app()
+        config = uvicorn.Config(app, host="127.0.0.1", port=18912, log_level="warning", lifespan="off")
+        self._server = uvicorn.Server(config)
+        self._thread = threading.Thread(target=self._server.run, daemon=True)
+        self._thread.start()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                response = httpx.get(f"{self.url}/.well-known/agent-card.json", timeout=0.5, trust_env=False)
+                if response.status_code == 200:
+                    return self
+            except Exception:
+                pass
+            time.sleep(0.1)
+        raise AssertionError("temporary slow A2A server did not start in time")
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._server is not None:
+            self._server.should_exit = True
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancelled.is_set()
 
 
 async def _create_remote_task(plugin, agent_address: str, task_query: str) -> str:
@@ -301,6 +408,29 @@ def test_live_push_notification_callback_receives_artifact_update():
         assert any(
             "PUSH_CALLBACK_ACK" in json.dumps(event, ensure_ascii=False) for event in decoded
         ), decoded
+
+
+def test_live_cancel_task_on_temporary_slow_server():
+    plugin = _load_plugin()
+
+    with _TemporarySlowA2AServer() as slow_server:
+        task_id = plugin._run_sync_or_async(
+            lambda: _create_remote_task(plugin, slow_server.url, "Respond slowly")
+        )
+        assert task_id, task_id
+
+        cancel_payload = _json_result(
+            plugin.cancel_task(
+                {
+                    "agent_address": slow_server.url,
+                    "task_id": task_id,
+                }
+            )
+        )
+        assert cancel_payload["success"] is True, cancel_payload
+        assert cancel_payload["task"]["id"] == task_id, cancel_payload
+        assert "canceled" in json.dumps(cancel_payload, ensure_ascii=False).lower(), cancel_payload
+        assert slow_server.cancelled is True
 
 
 def test_live_agent_cards_are_reachable_over_http():

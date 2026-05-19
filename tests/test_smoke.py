@@ -6,6 +6,8 @@ import tempfile
 import sys
 from pathlib import Path
 
+from starlette.requests import Request
+
 
 def test_plugin_importable():
     root = Path(__file__).resolve().parents[1]
@@ -26,6 +28,9 @@ def test_runtime_timeout_helpers():
     assert mod._is_terminal_task_state("completed") is True
     assert mod._is_terminal_task_state("working") is False
     assert mod._database_path().name == "a2a.sqlite3"
+    assert mod._require_bearer_auth() is True
+    assert mod._allow_anonymous_agent_card() is True
+    assert mod._fail_start_without_token() is True
 
 
 def test_collect_task_result_prefers_artifact_text():
@@ -302,3 +307,61 @@ def test_persistent_storage_backend_and_recovery():
             mod._run_sync_or_async(mod._dispose_persistent_backend_async)
             mod._STATE.clear()
             mod._STATE.update(original_state)
+
+
+def test_auth_config_validation_requires_token_when_enabled():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    original_load_config = mod._load_config
+    original_get_token = mod._get_token
+
+    def fake_load_config():
+        return {
+            "server": {
+                "require_bearer_auth": True,
+                "allow_anonymous_agent_card": True,
+                "fail_start_without_token": True,
+            }
+        }
+
+    mod._load_config = fake_load_config
+    mod._get_token = lambda: ""
+    try:
+        try:
+            mod._validate_auth_configuration()
+        except RuntimeError as exc:
+            assert "server token" in str(exc)
+        else:
+            raise AssertionError("expected _validate_auth_configuration to fail when token is missing")
+    finally:
+        mod._load_config = original_load_config
+        mod._get_token = original_get_token
+
+
+def test_build_server_context_uses_authenticated_owner():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/a2a/jsonrpc",
+            "headers": [(b"authorization", b"Bearer test-token")],
+        }
+    )
+    mod._mark_request_authenticated(request)
+    context = mod._build_server_context(request)
+
+    assert context.user.is_authenticated is True
+    assert context.user.user_name == "a2a-bearer"
+    assert context.state["headers"]["authorization"] == "Bearer test-token"

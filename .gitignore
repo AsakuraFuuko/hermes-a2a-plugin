@@ -7,3 +7,4 @@ config.yaml
 a2a_runtime.pid
 recovery/
 logs/
+data/

@@ -16,8 +16,12 @@ import httpx
 from google.protobuf import json_format
 from google.protobuf.timestamp_pb2 import Timestamp
 from starlette.applications import Starlette
-from starlette.routing import BaseRoute
+from starlette.authentication import AuthCredentials
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import BaseRoute, Route
 
+from a2a.auth.user import User
 from a2a.client import A2ACardResolver, ClientConfig, ClientFactory
 from a2a.server.agent_execution.agent_executor import AgentExecutor
 from a2a.server.agent_execution.context import RequestContext
@@ -167,6 +171,36 @@ def _get_token() -> str:
     return str(os.getenv(token_env, "")).strip()
 
 
+def _require_bearer_auth() -> bool:
+    server = _load_config().get("server")
+    if not isinstance(server, dict):
+        return True
+    raw = server.get("require_bearer_auth", True)
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _allow_anonymous_agent_card() -> bool:
+    server = _load_config().get("server")
+    if not isinstance(server, dict):
+        return True
+    raw = server.get("allow_anonymous_agent_card", True)
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _fail_start_without_token() -> bool:
+    server = _load_config().get("server")
+    if not isinstance(server, dict):
+        return True
+    raw = server.get("fail_start_without_token", True)
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+
+
 def _toolset_capabilities() -> list[str]:
     runtime = _load_config().get("runtime")
     if not isinstance(runtime, dict):
@@ -258,6 +292,71 @@ def _persistence_available() -> bool:
         create_async_engine is not None
         and DatabaseTaskStore is not None
         and DatabasePushNotificationConfigStore is not None
+    )
+
+
+class _A2ABearerUser(User):
+    @property
+    def is_authenticated(self) -> bool:
+        return True
+
+    @property
+    def user_name(self) -> str:
+        return _authenticated_owner_name()
+
+
+def _authenticated_owner_name() -> str:
+    return "a2a-bearer"
+
+
+def _extract_bearer_token(request: Request) -> str:
+    header = str(request.headers.get("authorization") or "").strip()
+    if not header:
+        return ""
+    parts = header.split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return ""
+    return parts[1].strip()
+
+
+def _auth_error_response(message: str, status_code: int = 401) -> JSONResponse:
+    return JSONResponse(
+        {"error": {"code": status_code, "message": message}},
+        status_code=status_code,
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def _mark_request_authenticated(request: Request) -> None:
+    request.scope["auth"] = AuthCredentials(["authenticated"])
+    request.scope["user"] = _A2ABearerUser()
+
+
+def _build_server_context(request: Request) -> ServerCallContext:
+    state: dict[str, Any] = {"headers": dict(request.headers)}
+    if "auth" in request.scope:
+        state["auth"] = request.scope["auth"]
+    auth = request.scope.get("auth")
+    scopes = getattr(auth, "scopes", None)
+    if isinstance(scopes, (list, tuple, set)) and "authenticated" in scopes:
+        return ServerCallContext(
+            user=_A2ABearerUser(),
+            state=state,
+        )
+    return ServerCallContext(state=state)
+
+
+def _validate_auth_configuration() -> None:
+    if not _require_bearer_auth():
+        return
+    if _get_token():
+        return
+    if _fail_start_without_token():
+        raise RuntimeError(
+            "A2A bearer auth is enabled but no server token is configured in token_env/HERMES_A2A_TOKEN"
+        )
+    logger.warning(
+        "A2A bearer auth is enabled but server token is missing; inbound auth enforcement is disabled"
     )
 
 
@@ -429,6 +528,91 @@ def initialize_runtime_storage(recover: bool = True) -> int:
         return 0
 
 
+class _HermesA2AContextBuilder:
+    def build(self, request: Request) -> ServerCallContext:
+        return _build_server_context(request)
+
+
+def _wrap_rpc_route_with_bearer_auth(route: BaseRoute) -> BaseRoute:
+    if not isinstance(route, Route):
+        return route
+    endpoint = route.endpoint
+
+    async def _guarded_endpoint(request: Request):
+        if not _require_bearer_auth():
+            return await endpoint(request)
+        expected = _get_token()
+        if not expected:
+            if _fail_start_without_token():
+                return _auth_error_response(
+                    "Bearer authentication is enabled but server token is not configured",
+                    503,
+                )
+            return await endpoint(request)
+        token = _extract_bearer_token(request)
+        if not token:
+            return _auth_error_response("Missing bearer token", 401)
+        if token != expected:
+            return _auth_error_response("Invalid bearer token", 403)
+        _mark_request_authenticated(request)
+        return await endpoint(request)
+
+    return Route(
+        path=route.path,
+        endpoint=_guarded_endpoint,
+        methods=list(route.methods or []),
+        name=route.name,
+        include_in_schema=route.include_in_schema,
+    )
+
+
+def _build_agent_card_routes(card: AgentCard) -> list[BaseRoute]:
+    if create_agent_card_routes is None:
+        return []
+    routes = list(
+        create_agent_card_routes(
+            card,
+            card_url="/.well-known/agent-card.json",
+        )
+    )
+    if _allow_anonymous_agent_card():
+        return routes
+
+    guarded: list[BaseRoute] = []
+    for route in routes:
+        if not isinstance(route, Route):
+            guarded.append(route)
+            continue
+        endpoint = route.endpoint
+
+        async def _guarded_card(request: Request, _endpoint=endpoint):
+            expected = _get_token()
+            if not expected:
+                if _fail_start_without_token():
+                    return _auth_error_response(
+                        "Bearer authentication is enabled but server token is not configured",
+                        503,
+                    )
+                return await _endpoint(request)
+            token = _extract_bearer_token(request)
+            if not token:
+                return _auth_error_response("Missing bearer token", 401)
+            if token != expected:
+                return _auth_error_response("Invalid bearer token", 403)
+            return await _endpoint(request)
+
+        guarded.append(
+            Route(
+                path=route.path,
+                endpoint=_guarded_card,
+                methods=list(route.methods or []),
+                name=route.name,
+                include_in_schema=route.include_in_schema,
+            )
+        )
+    return guarded
+
+
 async def _can_reach_local_server(host: str, port: int) -> bool:
     base = _public_base_url().rstrip("/")
     if not base:
@@ -522,27 +706,16 @@ def build_app(llm: Any | None = None):
     handler = _build_request_handler(llm=llm)
     card = _build_agent_card()
     if _HAS_SERVER_APPS and A2AStarletteApplication is not None:
-        return A2AStarletteApplication(
-            agent_card=card,
-            http_handler=handler,
-        ).build(
-            agent_card_url="/.well-known/agent-card.json",
-            rpc_url="/a2a/jsonrpc",
-        )
+        logger.info("Falling back to manual route assembly for Hermes A2A auth-aware HTTP endpoints")
     if _HAS_SERVER_ROUTES and create_agent_card_routes is not None and create_jsonrpc_routes is not None:
         routes: list[BaseRoute] = []
-        routes.extend(
-            create_agent_card_routes(
-                card,
-                card_url="/.well-known/agent-card.json",
-            )
+        routes.extend(_build_agent_card_routes(card))
+        rpc_routes = create_jsonrpc_routes(
+            handler,
+            rpc_url="/a2a/jsonrpc",
+            context_builder=_HermesA2AContextBuilder(),
         )
-        routes.extend(
-            create_jsonrpc_routes(
-                handler,
-                rpc_url="/a2a/jsonrpc",
-            )
-        )
+        routes.extend(_wrap_rpc_route_with_bearer_auth(route) for route in rpc_routes)
         return Starlette(routes=routes)
     raise RuntimeError("Installed a2a-sdk does not provide a supported HTTP server interface")
 
@@ -990,6 +1163,7 @@ class _HermesA2AAdapter(BasePlatformAdapter):
             logger.info("A2A server already reachable on %s:%s; reusing it", host, port)
             self._mark_connected()
             return True
+        _validate_auth_configuration()
         if not _get_token():
             logger.info("A2A server starting without bearer token")
         recovered = initialize_runtime_storage(recover=True)
@@ -1666,8 +1840,8 @@ def register(ctx) -> None:
         name="a2a",
         label="A2A",
         adapter_factory=lambda cfg: _HermesA2AAdapter(cfg),
-        check_fn=lambda: True,
-        validate_config=lambda cfg: True,
+        check_fn=lambda: not (_require_bearer_auth() and _fail_start_without_token() and not _get_token()),
+        validate_config=lambda cfg: not (_require_bearer_auth() and _fail_start_without_token() and not _get_token()),
         setup_fn=lambda: None,
         required_env=["HERMES_A2A_TOKEN"],
         install_hint="Install the official a2a-sdk[http-server] dependency.",

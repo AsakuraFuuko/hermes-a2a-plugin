@@ -23,6 +23,7 @@ from starlette.applications import Starlette
 LIVE = os.environ.get("HERMES_A2A_LIVE_TESTS") == "1"
 DEFAULT_ADDR = os.environ.get("HERMES_A2A_DEFAULT_ADDR", "http://127.0.0.1:18802").rstrip("/")
 REMOTE_ADDR = os.environ.get("HERMES_A2A_REMOTE_ADDR", "http://127.0.0.1:18803").rstrip("/")
+A2A_TOKEN = os.environ.get("HERMES_A2A_TOKEN", "").strip()
 
 pytestmark = [
     pytest.mark.skipif(not LIVE, reason="live-only - set HERMES_A2A_LIVE_TESTS=1"),
@@ -206,7 +207,7 @@ class _TemporarySlowA2AServer:
 
 
 async def _create_remote_task(plugin, agent_address: str, task_query: str) -> str:
-    httpx_client, client = await plugin._build_outbound_client(agent_address, "")
+    httpx_client, client = await plugin._build_outbound_client(agent_address, A2A_TOKEN)
     try:
         if plugin._PROTOBUF_SDK:
             from a2a.types.a2a_pb2 import SendMessageRequest
@@ -251,6 +252,24 @@ def test_live_cards_advertise_push_notifications():
         assert card["capabilities"]["pushNotifications"] is True, payload
 
 
+def test_live_agent_card_is_anonymous_but_jsonrpc_requires_bearer():
+    response = httpx.get(
+        f"{REMOTE_ADDR}/.well-known/agent-card.json",
+        timeout=10,
+        trust_env=False,
+    )
+    response.raise_for_status()
+    assert response.json()["capabilities"]["pushNotifications"] is True
+
+    rpc_response = httpx.post(
+        f"{REMOTE_ADDR}/a2a/jsonrpc",
+        json={"jsonrpc": "2.0", "id": "1", "method": "GetTask", "params": {"id": "missing"}},
+        timeout=10,
+        trust_env=False,
+    )
+    assert rpc_response.status_code == 401, rpc_response.text
+
+
 def test_live_task_tools_and_push_notification_crud():
     plugin = _load_plugin()
 
@@ -260,13 +279,13 @@ def test_live_task_tools_and_push_notification_crud():
     assert task_id, task_id
 
     status_payload = _json_result(
-        plugin.get_task_status({"agent_address": REMOTE_ADDR, "task_id": task_id})
+        plugin.get_task_status({"agent_address": REMOTE_ADDR, "task_id": task_id, "token": A2A_TOKEN})
     )
     assert status_payload["success"] is True, status_payload
     assert status_payload["task"]["id"] == task_id, status_payload
 
     list_payload = _json_result(
-        plugin.list_tasks({"agent_address": REMOTE_ADDR, "page_size": 20})
+        plugin.list_tasks({"agent_address": REMOTE_ADDR, "page_size": 20, "token": A2A_TOKEN})
     )
     assert list_payload["success"] is True, list_payload
     assert any(task.get("id") == task_id for task in list_payload["tasks"]["tasks"]), list_payload
@@ -280,6 +299,7 @@ def test_live_task_tools_and_push_notification_crud():
                 "id": config_id,
                 "url": "http://127.0.0.1:9999",
                 "push_token": "live-token",
+                "token": A2A_TOKEN,
                 "authentication": {
                     "scheme": "bearer",
                     "credentials": "live-secret",
@@ -296,6 +316,7 @@ def test_live_task_tools_and_push_notification_crud():
                 "agent_address": REMOTE_ADDR,
                 "task_id": task_id,
                 "id": config_id,
+                "token": A2A_TOKEN,
             }
         )
     )
@@ -307,6 +328,7 @@ def test_live_task_tools_and_push_notification_crud():
             {
                 "agent_address": REMOTE_ADDR,
                 "task_id": task_id,
+                "token": A2A_TOKEN,
             }
         )
     )
@@ -319,6 +341,7 @@ def test_live_task_tools_and_push_notification_crud():
                 "agent_address": REMOTE_ADDR,
                 "task_id": task_id,
                 "id": config_id,
+                "token": A2A_TOKEN,
             }
         )
     )
@@ -340,6 +363,7 @@ def test_live_subscribe_to_task_streams_events():
                 "agent_address": REMOTE_ADDR,
                 "task_id": task_id,
                 "timeout": 5,
+                "token": A2A_TOKEN,
             }
         )
     )
@@ -357,6 +381,7 @@ def test_live_call_a2a_agent_returns_final_text():
             {
                 "agent_address": REMOTE_ADDR,
                 "task_query": "Respond with only CALL_ACK",
+                "token": A2A_TOKEN,
             }
         )
     )
@@ -383,6 +408,7 @@ def test_live_push_notification_callback_receives_artifact_update():
                     "id": config_id,
                     "url": callback.url,
                     "push_token": "push-secret",
+                    "token": A2A_TOKEN,
                 }
             )
         )
@@ -394,6 +420,7 @@ def test_live_push_notification_callback_receives_artifact_update():
                     "agent_address": REMOTE_ADDR,
                     "task_id": task_id,
                     "timeout": 5,
+                    "token": A2A_TOKEN,
                 }
             )
         )
@@ -430,6 +457,7 @@ def test_live_push_notification_callback_5xx_does_not_break_task():
                     "id": config_id,
                     "url": callback.url,
                     "push_token": "push-5xx-secret",
+                    "token": A2A_TOKEN,
                 }
             )
         )
@@ -441,6 +469,7 @@ def test_live_push_notification_callback_5xx_does_not_break_task():
                     "agent_address": REMOTE_ADDR,
                     "task_id": task_id,
                     "timeout": 5,
+                    "token": A2A_TOKEN,
                 }
             )
         )
@@ -455,6 +484,7 @@ def test_live_push_notification_callback_5xx_does_not_break_task():
                 {
                     "agent_address": REMOTE_ADDR,
                     "task_id": task_id,
+                    "token": A2A_TOKEN,
                 }
             )
         )
@@ -495,6 +525,7 @@ def test_live_push_notification_callback_unreachable_does_not_break_task():
                 "id": config_id,
                 "url": "http://127.0.0.1:9/callback",
                 "push_token": "push-unreachable-secret",
+                "token": A2A_TOKEN,
             }
         )
     )
@@ -506,6 +537,7 @@ def test_live_push_notification_callback_unreachable_does_not_break_task():
                 "agent_address": REMOTE_ADDR,
                 "task_id": task_id,
                 "timeout": 5,
+                "token": A2A_TOKEN,
             }
         )
     )
@@ -520,6 +552,7 @@ def test_live_push_notification_callback_unreachable_does_not_break_task():
             {
                 "agent_address": REMOTE_ADDR,
                 "task_id": task_id,
+                "token": A2A_TOKEN,
             }
         )
     )

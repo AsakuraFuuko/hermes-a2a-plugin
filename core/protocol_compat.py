@@ -127,3 +127,35 @@ def wrap_latest_jsonrpc_result(payload: dict[str, Any], original_method: str) ->
         return payload
 
     return payload
+
+
+def wrap_latest_stream_result(payload: dict[str, Any], original_method: str) -> dict[str, Any]:
+    """Wrap a legacy stream event into the latest-spec StreamResponse envelope."""
+    if not isinstance(payload, dict) or "error" in payload or "result" not in payload:
+        return payload
+
+    if original_method not in {"SendStreamingMessage", "SubscribeToTask"}:
+        return payload
+
+    result = payload.get("result")
+    if not isinstance(result, dict):
+        return payload
+
+    if any(key in result for key in ("task", "message", "statusUpdate", "artifactUpdate")):
+        return payload
+
+    kind = result.get("kind")
+    payload = dict(payload)
+    if kind == "task" or _looks_like_task(result):
+        payload["result"] = {"task": result}
+        return payload
+    if kind == "message" or _looks_like_message(result):
+        payload["result"] = {"message": result}
+        return payload
+    if kind == "status-update":
+        payload["result"] = {"statusUpdate": result}
+        return payload
+    if kind == "artifact-update":
+        payload["result"] = {"artifactUpdate": result}
+        return payload
+    return payload

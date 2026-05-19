@@ -10,6 +10,7 @@ from a2a.core.protocol_compat import (
     annotate_audit_metadata,
     rewrite_jsonrpc_method_aliases,
     wrap_latest_jsonrpc_result,
+    wrap_latest_stream_result,
 )
 
 
@@ -78,3 +79,34 @@ def test_wrap_latest_jsonrpc_result_wraps_list_tasks():
 
     assert wrapped["result"]["tasks"][0]["id"] == "task-1"
     assert wrapped["result"]["nextPageToken"] == ""
+
+
+def test_wrap_latest_stream_result_wraps_status_update():
+    payload = {
+        "jsonrpc": "2.0",
+        "id": "1",
+        "result": {
+            "kind": "status-update",
+            "status": {"state": "working"},
+        },
+    }
+
+    wrapped = wrap_latest_stream_result(payload, "SendStreamingMessage")
+
+    assert wrapped["result"]["statusUpdate"]["kind"] == "status-update"
+
+
+def test_wrap_latest_stream_result_wraps_final_task():
+    payload = {
+        "jsonrpc": "2.0",
+        "id": "1",
+        "result": {
+            "kind": "task",
+            "id": "task-1",
+            "status": {"state": "completed"},
+        },
+    }
+
+    wrapped = wrap_latest_stream_result(payload, "SubscribeToTask")
+
+    assert wrapped["result"]["task"]["id"] == "task-1"

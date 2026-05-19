@@ -42,7 +42,11 @@ from core.config import load_config as load_a2a_config
 from core.runtime import resolve_runtime_settings, summarize_runtime_for_health
 from core.audit_middleware import A2AAuditMiddleware
 from core.server_card import build_agent_card_spec
-from core.protocol_compat import rewrite_jsonrpc_method_aliases, wrap_latest_jsonrpc_result
+from core.protocol_compat import (
+    rewrite_jsonrpc_method_aliases,
+    wrap_latest_jsonrpc_result,
+    wrap_latest_stream_result,
+)
 
 # Import resilience modules
 from resilience.health_check import (
@@ -1074,8 +1078,13 @@ async def main(port: int, host: str, token: Optional[str]):
                 not original_method
                 or original_method == rewritten_method
                 or getattr(response, "status_code", 0) != 200
-                or "application/json" not in str(response.headers.get("content-type", "")).lower()
             ):
+                return response
+
+            content_type = str(response.headers.get("content-type", "")).lower()
+            is_json = "application/json" in content_type
+            is_sse = "text/event-stream" in content_type
+            if not is_json and not is_sse:
                 return response
 
             body = b""
@@ -1083,9 +1092,22 @@ async def main(port: int, host: str, token: Optional[str]):
                 body += chunk
 
             try:
-                payload = json.loads(body.decode("utf-8"))
-                wrapped = wrap_latest_jsonrpc_result(payload, original_method)
-                body = json.dumps(wrapped, separators=(",", ":")).encode("utf-8")
+                if is_json:
+                    payload = json.loads(body.decode("utf-8"))
+                    wrapped = wrap_latest_jsonrpc_result(payload, original_method)
+                    body = json.dumps(wrapped, separators=(",", ":")).encode("utf-8")
+                elif is_sse:
+                    rewritten_lines: list[str] = []
+                    for line in body.decode("utf-8").splitlines():
+                        if line.startswith("data: "):
+                            try:
+                                payload = json.loads(line[6:])
+                                wrapped = wrap_latest_stream_result(payload, original_method)
+                                line = "data: " + json.dumps(wrapped, separators=(",", ":"))
+                            except Exception:
+                                pass
+                        rewritten_lines.append(line)
+                    body = ("\n".join(rewritten_lines) + "\n\n").encode("utf-8")
             except Exception as e:
                 logger.debug("A2A response compat wrapping skipped: %s", e)
 

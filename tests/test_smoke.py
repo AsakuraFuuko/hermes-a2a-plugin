@@ -301,6 +301,88 @@ def test_build_message_parts_supports_text_file_and_structured_parts():
         assert any(part.get("data") == {"k": "v"} for part in dumped)
 
 
+def test_build_send_message_request_supports_context_and_task_reuse():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    request, _message_id = mod._build_send_message_request(
+        {
+            "task_query": "hello",
+            "context_id": "ctx-123",
+            "task_id": "task-123",
+        }
+    )
+    message = request.message if hasattr(request, "message") else request
+    assert getattr(message, "context_id", "") == "ctx-123" or getattr(message, "contextId", "") == "ctx-123"
+    assert getattr(message, "task_id", "") == "task-123" or getattr(message, "taskId", "") == "task-123"
+
+
+def test_executor_builds_messages_from_context_history():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class FakeTaskStore:
+        async def list(self, request, call_context):
+            task = mod.Task(
+                id="task-old",
+                context_id="ctx-same",
+                status=mod.TaskStatus(state=mod.TaskState.TASK_STATE_COMPLETED),
+                history=[
+                    mod.Message(
+                        role=mod.Role.ROLE_USER,
+                        message_id="u1",
+                        parts=[mod.Part(text="第一轮用户问题")],
+                    )
+                ],
+                artifacts=[mod.Artifact(parts=[mod.Part(text="第一轮助手回答")])],
+            )
+            return type("Resp", (), {"tasks": [task], "next_page_token": ""})()
+
+    class FakeLLM:
+        def __init__(self):
+            self.messages = None
+
+        async def acomplete(self, *, messages, purpose, timeout):
+            self.messages = messages
+            return type("Resp", (), {"text": "第二轮答案"})()
+
+    from a2a.types.a2a_pb2 import SendMessageRequest
+
+    request = SendMessageRequest(
+        message=mod.Message(
+            role=mod.Role.ROLE_USER,
+            message_id="u2",
+            context_id="ctx-same",
+            parts=[mod.Part(text="第二轮用户问题")],
+        ),
+        configuration=mod.SendMessageConfiguration(return_immediately=True),
+    )
+    llm = FakeLLM()
+    executor = mod._HermesA2AExecutor(llm=llm, task_store=FakeTaskStore())
+    context = mod.RequestContext(
+        call_context=mod.ServerCallContext(),
+        request=request,
+        context_id="ctx-same",
+    )
+
+    messages = mod._run_sync_or_async(lambda: executor._build_messages(context, "第二轮用户问题"))
+    result = mod._run_sync_or_async(lambda: executor._answer("第二轮用户问题", messages))
+    assert result == "第二轮答案"
+    assert llm.messages == [
+        {"role": "user", "content": "第一轮用户问题"},
+        {"role": "assistant", "content": "第一轮助手回答"},
+        {"role": "user", "content": "第二轮用户问题"},
+    ]
+
+
 def test_verify_card_signatures_accepts_valid_hs256_signature():
     sys.path.insert(0, "/root/.hermes/hermes-agent")
     root = Path(__file__).resolve().parents[1]

@@ -766,8 +766,8 @@ def _build_extended_agent_card() -> AgentCard:
 
 
 def _build_request_handler(llm: Any | None = None) -> DefaultRequestHandler:
-    executor = _HermesA2AExecutor(llm=llm)
     task_store, push_config_store = _get_storage_backend()
+    executor = _HermesA2AExecutor(llm=llm, task_store=task_store)
     push_sender = BasePushNotificationSender(
         httpx.AsyncClient(timeout=_outbound_client_timeout_seconds()),
         push_config_store,
@@ -1363,6 +1363,85 @@ def _message_identifier(message: Any) -> str:
     ).strip()
 
 
+def _message_role_name(message: Any) -> str:
+    if message is None:
+        return ""
+    role = getattr(message, "role", None)
+    if role is None:
+        return ""
+    role_user = getattr(Role, "ROLE_USER", getattr(Role, "user", None))
+    role_agent = getattr(Role, "ROLE_AGENT", getattr(Role, "agent", None))
+    if role == role_user:
+        return "user"
+    if role == role_agent:
+        return "agent"
+    if isinstance(role, str):
+        return role.strip().lower()
+    role_name = str(getattr(role, "name", "") or "").strip().lower()
+    if role_name:
+        return role_name
+    return str(role).strip().lower()
+
+
+def _normalize_conversation_role(value: Any) -> str:
+    role = str(value or "").strip().lower()
+    if role in {"role_user", "user"}:
+        return "user"
+    if role in {"role_agent", "agent", "assistant"}:
+        return "assistant"
+    return ""
+
+
+async def _build_context_conversation_messages(
+    task_store: Any,
+    call_context: ServerCallContext,
+    context_id: str,
+) -> list[dict[str, str]]:
+    if not context_id or task_store is None:
+        return []
+    tasks: list[Any] = []
+    page_token = ""
+    while True:
+        request = ListTasksRequest(context_id=context_id, page_size=200, include_artifacts=True)
+        if page_token:
+            request.page_token = page_token
+        response = await task_store.list(request, call_context)
+        tasks.extend(list(getattr(response, "tasks", []) or []))
+        page_token = str(getattr(response, "next_page_token", "") or "")
+        if not page_token:
+            break
+    tasks.sort(
+        key=lambda task: (
+            getattr(getattr(task, "status", None), "timestamp", None).ToJsonString()
+            if getattr(getattr(task, "status", None), "HasField", lambda _name: False)("timestamp")
+            else "",
+            _task_identifier(task),
+        )
+    )
+
+    messages: list[dict[str, str]] = []
+    for task in tasks:
+        history = list(getattr(task, "history", []) or [])
+        for item in history:
+            role = _normalize_conversation_role(_message_role_name(item))
+            text = "\n".join(text for text in _extract_message_text(item) if text).strip()
+            if role and text:
+                messages.append({"role": role, "content": text})
+
+        artifact_text = "\n".join(text for text in _collect_task_result_text(task) if text).strip()
+        if artifact_text:
+            messages.append({"role": "assistant", "content": artifact_text})
+            continue
+
+        status_message = getattr(getattr(task, "status", None), "message", None)
+        status_role = _normalize_conversation_role(_message_role_name(status_message))
+        status_text = "\n".join(text for text in _extract_message_text(status_message) if text).strip()
+        if status_role == "assistant" and status_text:
+            messages.append({"role": "assistant", "content": status_text})
+
+    return messages
+
+
 def _decode_base64_payload(value: str) -> bytes:
     padding = "=" * (-len(value) % 4)
     return base64.b64decode(value + padding)
@@ -1478,6 +1557,8 @@ def _build_message_parts(args: dict[str, Any]) -> list[Any]:
 
 def _build_send_message_request(args: dict[str, Any]) -> tuple[Any, str]:
     parts = _build_message_parts(args)
+    context_id = str(args.get("context_id") or "").strip()
+    task_id = str(args.get("task_id") or "").strip()
     if _PROTOBUF_SDK:
         from a2a.types.a2a_pb2 import SendMessageRequest
 
@@ -1486,6 +1567,10 @@ def _build_send_message_request(args: dict[str, Any]) -> tuple[Any, str]:
             message_id=str(uuid.uuid4()),
             parts=parts,
         )
+        if context_id:
+            message.context_id = context_id
+        if task_id:
+            message.task_id = task_id
         configuration = SendMessageConfiguration(return_immediately=True)
         return SendMessageRequest(message=message, configuration=configuration), _message_identifier(message)
 
@@ -1494,6 +1579,10 @@ def _build_send_message_request(args: dict[str, Any]) -> tuple[Any, str]:
         messageId=str(uuid.uuid4()),
         parts=parts,
     )
+    if context_id:
+        message.contextId = context_id
+    if task_id:
+        message.taskId = task_id
     return message, _message_identifier(message)
 
 
@@ -1730,8 +1819,9 @@ def _resolve_peer_token(peer_name: str) -> str:
 
 
 class _HermesA2AExecutor(AgentExecutor):
-    def __init__(self, llm: Any | None = None) -> None:
+    def __init__(self, llm: Any | None = None, task_store: Any | None = None) -> None:
         self._llm = llm
+        self._task_store = task_store
 
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         user_input = context.get_user_input().strip()
@@ -1767,7 +1857,8 @@ class _HermesA2AExecutor(AgentExecutor):
         )
         await updater.start_work(message=updater.new_agent_message([Part(text="Working...")]))
 
-        text = await self._answer(user_input)
+        messages = await self._build_messages(context, user_input)
+        text = await self._answer(user_input, messages)
         await updater.add_artifact(
             parts=[Part(text=text)],
             name="response",
@@ -1783,7 +1874,22 @@ class _HermesA2AExecutor(AgentExecutor):
         )
         await updater.cancel()
 
-    async def _answer(self, user_input: str) -> str:
+    async def _build_messages(self, context: RequestContext, user_input: str) -> list[dict[str, str]]:
+        messages: list[dict[str, str]] = []
+        context_id = str(context.context_id or "").strip()
+        if context_id and self._task_store is not None:
+            messages.extend(
+                await _build_context_conversation_messages(
+                    self._task_store,
+                    context.call_context,
+                    context_id,
+                )
+            )
+        if user_input:
+            messages.append({"role": "user", "content": user_input})
+        return messages
+
+    async def _answer(self, user_input: str, messages: list[dict[str, str]] | None = None) -> str:
         if not user_input:
             return "Hello."
         if self._llm is None:
@@ -1791,7 +1897,7 @@ class _HermesA2AExecutor(AgentExecutor):
         timeout = _inbound_llm_timeout_seconds()
         try:
             result = await self._llm.acomplete(
-                messages=[{"role": "user", "content": user_input}],
+                messages=messages or [{"role": "user", "content": user_input}],
                 purpose="a2a-inbound",
                 timeout=timeout,
             )
@@ -1966,6 +2072,8 @@ def _register_task_tools(ctx) -> None:
                 "peer_name": {"type": "string"},
                 "agent_address": {"type": "string"},
                 "task_query": {"type": "string"},
+                "context_id": {"type": "string"},
+                "task_id": {"type": "string"},
                 "file_paths": {"type": "array", "items": {"type": "string"}},
                 "parts": {"type": "array", "items": {"type": "object"}},
                 "token": {"type": "string"},
@@ -2043,6 +2151,8 @@ def _register_task_tools(ctx) -> None:
                 "peer_name": {"type": "string"},
                 "agent_address": {"type": "string"},
                 "task_query": {"type": "string"},
+                "context_id": {"type": "string"},
+                "task_id": {"type": "string"},
                 "file_paths": {"type": "array", "items": {"type": "string"}},
                 "parts": {"type": "array", "items": {"type": "object"}},
                 "timeout": {"type": "number"},
@@ -2709,6 +2819,8 @@ def register(ctx) -> None:
                     "peer_name": {"type": "string"},
                     "agent_address": {"type": "string"},
                     "task_query": {"type": "string"},
+                    "context_id": {"type": "string"},
+                    "task_id": {"type": "string"},
                     "file_paths": {"type": "array", "items": {"type": "string"}},
                     "parts": {"type": "array", "items": {"type": "object"}},
                     "token": {"type": "string"},

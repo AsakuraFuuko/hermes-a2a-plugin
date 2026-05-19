@@ -502,6 +502,35 @@ def test_live_send_a2a_message_supports_file_paths():
     assert payload["task_id"], payload
 
 
+def test_live_context_reuse_preserves_multi_turn_history():
+    plugin = _load_plugin()
+
+    first_payload = _json_result(
+        plugin.send_a2a_message(
+            {
+                "agent_address": REMOTE_ADDR,
+                "task_query": "第一轮：记住暗号 kiwi-42。只回复 ACK-KIWI",
+                "token": A2A_TOKEN,
+            }
+        )
+    )
+    assert first_payload["success"] is True, first_payload
+    assert first_payload["context_id"], first_payload
+
+    second_payload = _json_result(
+        plugin.call_a2a_agent(
+            {
+                "agent_address": REMOTE_ADDR,
+                "context_id": first_payload["context_id"],
+                "task_query": "第二轮：我上一轮让你记住的暗号是什么？只回复暗号本身。",
+                "token": A2A_TOKEN,
+            }
+        )
+    )
+    assert second_payload["success"] is True, second_payload
+    assert "kiwi-42" in second_payload["response"].lower(), second_payload
+
+
 def test_live_subscribe_to_task_streams_events():
     plugin = _load_plugin()
 

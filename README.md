@@ -1,0 +1,33 @@
+# hermes_a2a
+
+Hermes A2A platform plugin built on the official A2A Python SDK.
+
+## Live checks
+
+Both local gateways should be running first:
+
+- default gateway: `http://127.0.0.1:18802`
+- xiaoai gateway: `http://127.0.0.1:18803`
+
+Check that both agent cards advertise push notifications:
+
+```bash
+curl --noproxy '*' -sf http://127.0.0.1:18802/.well-known/agent-card.json | jq -r '.capabilities.pushNotifications'
+curl --noproxy '*' -sf http://127.0.0.1:18803/.well-known/agent-card.json | jq -r '.capabilities.pushNotifications'
+```
+
+Run the opt-in live regression tests:
+
+```bash
+HERMES_A2A_LIVE_TESTS=1 pytest -q tests/test_live.py
+```
+
+Optional endpoint overrides:
+
+- `HERMES_A2A_DEFAULT_ADDR`
+- `HERMES_A2A_REMOTE_ADDR`
+
+## Failure hints
+
+- `Push notifications are not supported by the agent`: the remote card does not expose `pushNotifications=true`, or the server was started without push notification support wired into the request handler.
+- `Task not found`: the task id usually came from an older gateway process or a different target gateway.

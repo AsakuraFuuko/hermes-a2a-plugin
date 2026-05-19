@@ -158,6 +158,45 @@ def test_live_task_tools_and_push_notification_crud():
     assert delete_payload["deleted"] is True, delete_payload
 
 
+def test_live_subscribe_to_task_streams_events():
+    plugin = _load_plugin()
+
+    task_id = plugin._run_sync_or_async(
+        lambda: _create_remote_task(plugin, REMOTE_ADDR, "Respond with only SUBSCRIBE_ACK")
+    )
+    assert task_id, task_id
+
+    subscribe_payload = _json_result(
+        plugin.subscribe_to_task(
+            {
+                "agent_address": REMOTE_ADDR,
+                "task_id": task_id,
+                "timeout": 5,
+            }
+        )
+    )
+    assert subscribe_payload["success"] is True, subscribe_payload
+    assert subscribe_payload["task_id"] == task_id, subscribe_payload
+    assert "Working..." in subscribe_payload["events"], subscribe_payload
+    assert "SUBSCRIBE_ACK" in subscribe_payload["events"], subscribe_payload
+
+
+def test_live_call_a2a_agent_returns_final_text():
+    plugin = _load_plugin()
+
+    payload = _json_result(
+        plugin.call_a2a_agent(
+            {
+                "agent_address": REMOTE_ADDR,
+                "task_query": "Respond with only CALL_ACK",
+            }
+        )
+    )
+    assert payload["success"] is True, payload
+    assert payload["agent_address"] == REMOTE_ADDR, payload
+    assert "CALL_ACK" in payload["response"], payload
+
+
 def test_live_agent_cards_are_reachable_over_http():
     for agent_address in (DEFAULT_ADDR, REMOTE_ADDR):
         response = httpx.get(

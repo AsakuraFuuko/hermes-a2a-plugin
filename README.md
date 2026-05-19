@@ -19,7 +19,7 @@ curl --noproxy '*' -sf http://127.0.0.1:18803/.well-known/agent-card.json | jq -
 Run the opt-in live regression tests:
 
 ```bash
-HERMES_A2A_LIVE_TESTS=1 pytest -q tests/test_live.py
+HERMES_A2A_LIVE_TESTS=1 /root/.hermes/hermes-agent/venv/bin/pytest -q tests/test_live.py
 ```
 
 Optional endpoint overrides:

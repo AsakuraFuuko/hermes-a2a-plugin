@@ -199,6 +199,112 @@ def test_subscribe_timeout_returns_failure():
     assert 'timed out' in result
 
 
+def test_drain_handler_runtime_cleans_v2_active_tasks_and_background_tasks():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class FakeAsyncQueue:
+        def __init__(self):
+            self.shutdown_calls = []
+
+        def shutdown(self, immediate=False):
+            self.shutdown_calls.append(immediate)
+
+    class FakeEventQueue:
+        def __init__(self):
+            self.close_calls = []
+
+        async def close(self, immediate=False):
+            self.close_calls.append(immediate)
+
+    class FakeActiveTask:
+        def __init__(self, producer_task, consumer_task):
+            self._request_queue = FakeAsyncQueue()
+            self._event_queue_agent = FakeEventQueue()
+            self._event_queue_subscribers = FakeEventQueue()
+            self._producer_task = producer_task
+            self._consumer_task = consumer_task
+            self._is_finished = asyncio.Event()
+
+    class FakeRegistry:
+        def __init__(self, active_task, cleanup_task):
+            self._active_tasks = {"task-v2": active_task}
+            self._cleanup_tasks = {cleanup_task}
+
+    class FakeLegacyQueueManager:
+        def __init__(self):
+            self.closed = []
+            self._task_queue = {"task-a": object(), "task-b": object()}
+
+        async def close(self, task_id):
+            self.closed.append(task_id)
+            self._task_queue.pop(task_id, None)
+
+    class FakeHandler:
+        def __init__(self, active_task, cleanup_task):
+            self._running_agents = {}
+            self._running_agents_lock = asyncio.Lock()
+            self._background_tasks = set()
+            self._queue_manager = FakeLegacyQueueManager()
+            self._active_task_registry = FakeRegistry(active_task, cleanup_task)
+
+    async def _producer():
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            raise
+
+    async def _consumer():
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            raise
+
+    async def _background():
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            raise
+
+    async def _cleanup():
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            raise
+
+    async def _run():
+        producer_task = asyncio.create_task(_producer())
+        consumer_task = asyncio.create_task(_consumer())
+        cleanup_task = asyncio.create_task(_cleanup())
+        background_task = asyncio.create_task(_background())
+        active_task = FakeActiveTask(producer_task, consumer_task)
+        handler = FakeHandler(active_task, cleanup_task)
+        handler._running_agents["task-a"] = producer_task
+        handler._background_tasks.add(background_task)
+
+        await mod._drain_handler_runtime(handler)
+
+        assert handler._running_agents == {}
+        assert handler._background_tasks == set()
+        assert handler._active_task_registry._active_tasks == {}
+        assert handler._active_task_registry._cleanup_tasks == set()
+        assert sorted(handler._queue_manager.closed) == ["task-a", "task-b"]
+        assert active_task._request_queue.shutdown_calls == [True]
+        assert active_task._event_queue_agent.close_calls == [True]
+        assert active_task._event_queue_subscribers.close_calls == [True]
+        assert active_task._is_finished.is_set() is True
+        assert producer_task.cancelled() is True
+        assert consumer_task.cancelled() is True
+        assert cleanup_task.cancelled() is True
+        assert background_task.cancelled() is True
+
+    asyncio.run(_run())
+
+
 def test_push_notification_helpers():
     sys.path.insert(0, "/root/.hermes/hermes-agent")
     root = Path(__file__).resolve().parents[1]

@@ -779,6 +779,125 @@ def _build_request_handler(llm: Any | None = None) -> DefaultRequestHandler:
     return DefaultRequestHandler(**handler_kwargs)
 
 
+async def _drain_handler_runtime(handler: Any) -> None:
+    if handler is None:
+        return
+
+    async def _cancel_and_wait(task: Any, *, timeout: float = 2.0) -> None:
+        if not isinstance(task, asyncio.Task):
+            return
+        if not task.done():
+            task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await asyncio.wait_for(task, timeout=timeout)
+
+    async def _shutdown_active_task(active_task: Any) -> None:
+        request_queue = getattr(active_task, "_request_queue", None)
+        if request_queue is not None:
+            shutdown = getattr(request_queue, "shutdown", None)
+            if callable(shutdown):
+                with contextlib.suppress(Exception):
+                    shutdown(immediate=True)
+
+        for attr_name in ("_event_queue_agent", "_event_queue_subscribers"):
+            queue = getattr(active_task, attr_name, None)
+            close = getattr(queue, "close", None)
+            if callable(close):
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(close(immediate=True), timeout=2)
+
+        await _cancel_and_wait(getattr(active_task, "_producer_task", None))
+        await _cancel_and_wait(getattr(active_task, "_consumer_task", None))
+
+        finished = getattr(active_task, "_is_finished", None)
+        if isinstance(finished, asyncio.Event):
+            finished.set()
+
+    running_agents = getattr(handler, "_running_agents", None)
+    running_agents_lock = getattr(handler, "_running_agents_lock", None)
+    queue_manager = getattr(handler, "_queue_manager", None)
+    background_tasks = getattr(handler, "_background_tasks", None)
+    active_task_registry = getattr(handler, "_active_task_registry", None)
+
+    task_ids: list[str] = []
+    producer_items: list[tuple[str, asyncio.Task]] = []
+    active_tasks: list[Any] = []
+    cleanup_tasks: list[asyncio.Task] = []
+
+    registry_tasks = getattr(active_task_registry, "_active_tasks", None)
+    if isinstance(registry_tasks, dict):
+        active_tasks = list(registry_tasks.values())
+
+    registry_cleanup_tasks = getattr(active_task_registry, "_cleanup_tasks", None)
+    if isinstance(registry_cleanup_tasks, set):
+        cleanup_tasks = [
+            task for task in registry_cleanup_tasks if isinstance(task, asyncio.Task)
+        ]
+
+    for active_task in active_tasks:
+        await _shutdown_active_task(active_task)
+
+    for cleanup_task in cleanup_tasks:
+        await _cancel_and_wait(cleanup_task)
+
+    if isinstance(registry_tasks, dict):
+        registry_tasks.clear()
+    if isinstance(registry_cleanup_tasks, set):
+        registry_cleanup_tasks.clear()
+
+    if isinstance(running_agents, dict) and isinstance(running_agents_lock, asyncio.Lock):
+        async with running_agents_lock:
+            producer_items = [
+                (str(task_id), task)
+                for task_id, task in running_agents.items()
+                if isinstance(task, asyncio.Task)
+            ]
+    elif isinstance(running_agents, dict):
+        producer_items = [
+            (str(task_id), task)
+            for task_id, task in running_agents.items()
+            if isinstance(task, asyncio.Task)
+        ]
+
+    for task_id, producer_task in producer_items:
+        task_ids.append(task_id)
+        if not producer_task.done():
+            producer_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await asyncio.wait_for(producer_task, timeout=2)
+
+    if isinstance(queue_manager, object):
+        for task_id in task_ids:
+            close = getattr(queue_manager, "close", None)
+            if callable(close):
+                with contextlib.suppress(Exception):
+                    await close(task_id)
+
+        task_queue = getattr(queue_manager, "_task_queue", None)
+        if isinstance(task_queue, dict):
+            for task_id in list(task_queue.keys()):
+                close = getattr(queue_manager, "close", None)
+                if callable(close):
+                    with contextlib.suppress(Exception):
+                        await close(task_id)
+
+    if isinstance(running_agents, dict):
+        running_agents.clear()
+
+    background_list = list(background_tasks) if isinstance(background_tasks, set) else []
+    for task in background_list:
+        if isinstance(task, asyncio.Task) and not task.done():
+            task.cancel()
+
+    for task in background_list:
+        if isinstance(task, asyncio.Task):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(task, timeout=2)
+
+    if isinstance(background_tasks, set):
+        background_tasks.clear()
+
+
 def _wrap_protected_route(route: BaseRoute) -> BaseRoute:
     if isinstance(route, Mount):
         wrapped_routes = [_wrap_protected_route(child) for child in route.routes]
@@ -843,7 +962,9 @@ def build_app(llm: Any | None = None):
         )
         routes.extend(_wrap_protected_route(route) for route in rpc_routes)
         routes.extend(_wrap_protected_route(route) for route in rest_routes)
-        return Starlette(routes=routes)
+        app = Starlette(routes=routes)
+        app.state.a2a_handler = handler
+        return app
     raise RuntimeError("Installed a2a-sdk does not provide a supported HTTP server interface")
 
 
@@ -1322,20 +1443,29 @@ class _HermesA2AAdapter(BasePlatformAdapter):
         return True
 
     async def disconnect(self) -> None:
-        if self._server is not None:
-            try:
-                self._server.should_exit = True
-            except Exception:
-                pass
-        if self._server_task is not None:
-            self._server_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._server_task
-        self._server_task = None
-        self._server = None
-        self._server_app = None
-        await _dispose_persistent_backend_async()
-        self._mark_disconnected()
+        handler = getattr(getattr(self._server_app, "state", None), "a2a_handler", None)
+        try:
+            if self._server is not None:
+                try:
+                    self._server.should_exit = True
+                except Exception:
+                    pass
+            await _drain_handler_runtime(handler)
+            if self._server_task is not None:
+                try:
+                    await asyncio.wait_for(self._server_task, timeout=5)
+                except asyncio.TimeoutError:
+                    self._server_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await self._server_task
+                except asyncio.CancelledError:
+                    pass
+        finally:
+            self._server_task = None
+            self._server = None
+            self._server_app = None
+            await _dispose_persistent_backend_async()
+            self._mark_disconnected()
 
     async def send(
         self,

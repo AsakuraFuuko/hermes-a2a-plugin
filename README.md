@@ -65,7 +65,9 @@ The live suite covers:
 
 - agent card reachability and `pushNotifications=true`
 - `extendedAgentCard=true` and protected extended card access
+- strict extended-card signature verification when enabled
 - real task creation and task tools
+- richer part sending through `task_query`, `file_paths`, and structured `parts`
 - `cancel_task` against a temporary slow A2A server
 - `subscribe_to_task` event streaming
 - `call_a2a_agent` end-to-end response polling
@@ -88,10 +90,16 @@ Optional endpoint overrides:
 
 - Quick one-shot remote call:
   use `call_a2a_agent`
+- File-based call:
+  use `file_paths` with `send_a2a_message`, `call_a2a_agent`, or `call_a2a_agent_stream`
+- Structured part call:
+  use `parts` with `text`, `raw`, `url`, `data`, `filename`, `media_type`, `metadata`
 - Long-running or debuggable remote task:
   create/send once, keep the returned `task_id`, then use `get_task_status`, `list_tasks`, `subscribe_to_task`
 - Push-based completion tracking:
   create a push config first, then trigger or subscribe to the task
+- Signed protected card fetch:
+  use `get_extended_agent_card` with `verify_signature=true` and `signature_secret`
 
 Typical long-task flow:
 
@@ -104,6 +112,7 @@ Typical long-task flow:
 
 - `401 Missing bearer token`: the endpoint is protected and no bearer header or tool `token` was sent
 - `403 Invalid bearer token`: bearer was sent but does not match `HERMES_A2A_TOKEN`
+- `extended agent card signature verification failed`: verification was enabled and the returned protected card signature did not match the provided secret
 - startup failure about server token: `require_bearer_auth=true` and `fail_start_without_token=true`, but the token env is missing
 - `Push notifications are not supported by the agent`: the remote card does not expose `pushNotifications=true`, or the server was started without push notification support wired into the request handler.
 - `Task not found`: the task id usually came from an older gateway process or a different target gateway.

@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import hashlib
+import hmac
 import http.server
 import importlib.util
 import json
 import os
 import socketserver
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -316,6 +320,60 @@ def test_live_get_extended_agent_card_tool():
     assert "bearerAuth" in card["security_schemes"] or "bearerAuth" in card["securitySchemes"]
 
 
+def test_live_get_extended_agent_card_signature_verification_paths():
+    plugin = _load_plugin()
+
+    base_payload = _json_result(
+        plugin.get_extended_agent_card(
+            {
+                "agent_address": REMOTE_ADDR,
+                "token": A2A_TOKEN,
+            }
+        )
+    )
+    assert base_payload["success"] is True, base_payload
+    card = base_payload["extended_agent_card"]
+    card["signatures"] = [
+        {
+            "protected": "live-protected",
+            "signature": base64.urlsafe_b64encode(
+                hmac.new(b"live-secret", b"live-protected", hashlib.sha256).digest()
+            ).decode("ascii").rstrip("="),
+            "header": {"alg": "HS256"},
+        }
+    ]
+
+    original_card_to_dict = plugin._card_to_dict
+    plugin._card_to_dict = lambda _card: card
+    try:
+        ok_payload = _json_result(
+            plugin.get_extended_agent_card(
+                {
+                    "agent_address": REMOTE_ADDR,
+                    "token": A2A_TOKEN,
+                    "verify_signature": True,
+                    "signature_secret": "live-secret",
+                }
+            )
+        )
+        assert ok_payload["success"] is True, ok_payload
+        assert ok_payload["signature_verified"] is True, ok_payload
+
+        bad_payload = _json_result(
+            plugin.get_extended_agent_card(
+                {
+                    "agent_address": REMOTE_ADDR,
+                    "token": A2A_TOKEN,
+                    "verify_signature": True,
+                    "signature_secret": "wrong-secret",
+                }
+            )
+        )
+        assert bad_payload["success"] is False, bad_payload
+    finally:
+        plugin._card_to_dict = original_card_to_dict
+
+
 def test_live_task_tools_and_push_notification_crud():
     plugin = _load_plugin()
 
@@ -425,6 +483,25 @@ def test_live_send_a2a_message_returns_task_identifiers():
     assert status_payload["task"]["id"] == payload["task_id"], status_payload
 
 
+def test_live_send_a2a_message_supports_file_paths():
+    plugin = _load_plugin()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "prompt.txt"
+        path.write_text("Respond with only FILE_ACK", encoding="utf-8")
+        payload = _json_result(
+            plugin.send_a2a_message(
+                {
+                    "agent_address": REMOTE_ADDR,
+                    "file_paths": [str(path)],
+                    "token": A2A_TOKEN,
+                }
+            )
+        )
+    assert payload["success"] is True, payload
+    assert payload["task_id"], payload
+
+
 def test_live_subscribe_to_task_streams_events():
     plugin = _load_plugin()
 
@@ -483,6 +560,26 @@ def test_live_call_a2a_agent_stream_returns_events():
     assert payload["events"], payload
     assert any("Working..." in (event.get("text") or "") for event in payload["events"]), payload
     assert "STREAM_ACK" in payload["final_response"], payload
+    assert payload["artifacts"], payload
+
+
+def test_live_call_a2a_agent_supports_structured_parts():
+    plugin = _load_plugin()
+
+    payload = _json_result(
+        plugin.call_a2a_agent(
+            {
+                "agent_address": REMOTE_ADDR,
+                "parts": [
+                    {"text": "Respond with only STRUCT_ACK"},
+                    {"data": {"source": "live"}},
+                ],
+                "token": A2A_TOKEN,
+            }
+        )
+    )
+    assert payload["success"] is True, payload
+    assert "STRUCT_ACK" in payload["response"], payload
 
 
 def test_live_push_notification_callback_receives_artifact_update():

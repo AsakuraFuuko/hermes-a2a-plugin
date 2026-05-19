@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import importlib.util
 import tempfile
 import sys
@@ -268,6 +271,85 @@ def test_send_a2a_message_returns_identifiers():
     assert payload["message_id"]
 
 
+def test_build_message_parts_supports_text_file_and_structured_parts():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "sample.txt"
+        path.write_text("file-body", encoding="utf-8")
+        parts = mod._build_message_parts(
+            {
+                "task_query": "hello",
+                "file_paths": [str(path)],
+                "parts": [
+                    {"url": "https://example.com/a.png", "filename": "a.png"},
+                    {"raw": base64.b64encode(b"raw-body").decode("ascii"), "filename": "raw.bin"},
+                    {"data": {"k": "v"}, "metadata": {"m": 1}},
+                ],
+            }
+        )
+        dumped = [mod._part_to_dict(part) for part in parts]
+        assert dumped[0]["text"] == "hello"
+        assert any(part.get("text") == "file-body" for part in dumped)
+        assert any(part.get("url") == "https://example.com/a.png" for part in dumped)
+        assert any(part.get("raw") for part in dumped)
+        assert any(part.get("data") == {"k": "v"} for part in dumped)
+
+
+def test_verify_card_signatures_accepts_valid_hs256_signature():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    protected = "test-protected"
+    signature = base64.urlsafe_b64encode(
+        hmac.new(b"secret", protected.encode("utf-8"), hashlib.sha256).digest()
+    ).decode("ascii").rstrip("=")
+    card = {
+        "signatures": [
+            {
+                "protected": protected,
+                "signature": signature,
+                "header": {"alg": "HS256"},
+            }
+        ]
+    }
+    mod._verify_card_signatures(card, {"verify_signature": True, "signature_secret": "secret"})
+
+
+def test_verify_card_signatures_rejects_invalid_signature():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    card = {
+        "signatures": [
+            {
+                "protected": "test-protected",
+                "signature": "invalid",
+                "header": {"alg": "HS256"},
+            }
+        ]
+    }
+    try:
+        mod._verify_card_signatures(card, {"verify_signature": True, "signature_secret": "secret"})
+    except ValueError as exc:
+        assert "verification failed" in str(exc)
+    else:
+        raise AssertionError("expected signature verification failure")
+
+
 def test_call_a2a_agent_stream_returns_events_and_final_response():
     sys.path.insert(0, "/root/.hermes/hermes-agent")
     root = Path(__file__).resolve().parents[1]
@@ -316,6 +398,8 @@ def test_call_a2a_agent_stream_returns_events_and_final_response():
     assert payload["success"] is True
     assert payload["task_id"] == "task-stream-1"
     assert payload["final_response"] == "STREAM_DONE"
+    assert payload["artifacts"]
+    assert payload["artifact_texts"] == ["STREAM_DONE"]
     assert payload["events"]
     assert payload["events"][0]["type"] == "task"
 
@@ -331,6 +415,41 @@ def test_get_extended_agent_card_requires_target():
     payload = mod.json.loads(mod.get_extended_agent_card({}))
     assert payload["success"] is False
     assert "agent_address" in payload["error"]
+
+
+def test_get_extended_agent_card_requires_secret_when_verification_enabled():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class FakeClient:
+        async def get_extended_agent_card(self, request):
+            return mod._build_extended_agent_card()
+
+        async def close(self):
+            return None
+
+    class FakeHttpxClient:
+        async def aclose(self):
+            return None
+
+    async def fake_build_outbound_client(agent_address, token):
+        return FakeHttpxClient(), FakeClient()
+
+    mod._build_outbound_client = fake_build_outbound_client
+    payload = mod.json.loads(
+        mod.get_extended_agent_card(
+            {
+                "agent_address": "http://127.0.0.1:18803",
+                "verify_signature": True,
+            }
+        )
+    )
+    assert payload["success"] is False
+    assert "signature_secret" in payload["error"]
 
 
 def test_drain_handler_runtime_cleans_v2_active_tasks_and_background_tasks():

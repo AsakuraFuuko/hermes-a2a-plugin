@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import hashlib
+import hmac
 import json
 import logging
+import mimetypes
 import os
 import threading
 import time
@@ -14,6 +18,7 @@ from typing import Any, Optional
 
 import httpx
 from google.protobuf import json_format
+from google.protobuf.struct_pb2 import Struct, Value
 from google.protobuf.timestamp_pb2 import Timestamp
 from starlette.applications import Starlette
 from starlette.authentication import AuthCredentials
@@ -1070,6 +1075,60 @@ def _extract_artifact_text(artifact: Artifact | None) -> list[str]:
     return texts
 
 
+def _part_to_dict(part: Any) -> dict[str, Any]:
+    if part is None:
+        return {}
+    if hasattr(part, "SerializeToString") and hasattr(part, "DESCRIPTOR"):
+        try:
+            return json_format.MessageToDict(part, preserving_proto_field_name=True)
+        except Exception:
+            pass
+    if hasattr(part, "model_dump"):
+        try:
+            dumped = part.model_dump(by_alias=True)
+            if isinstance(dumped, dict):
+                return dumped
+        except Exception:
+            pass
+    data = getattr(part, "data", None)
+    raw = getattr(part, "raw", None)
+    payload: dict[str, Any] = {}
+    for key in ("text", "url", "filename", "media_type", "metadata"):
+        value = getattr(part, key, None)
+        if value not in (None, "", {}):
+            payload[key] = value
+    if raw not in (None, b""):
+        payload["raw"] = base64.b64encode(bytes(raw)).decode("ascii")
+    if data is not None:
+        payload["data"] = json.loads(json_format.MessageToJson(data))
+    return payload
+
+
+def _artifact_to_dict(artifact: Any) -> dict[str, Any]:
+    if artifact is None:
+        return {}
+    if hasattr(artifact, "SerializeToString") and hasattr(artifact, "DESCRIPTOR"):
+        try:
+            return json_format.MessageToDict(artifact, preserving_proto_field_name=True)
+        except Exception:
+            pass
+    if hasattr(artifact, "model_dump"):
+        try:
+            dumped = artifact.model_dump(by_alias=True)
+            if isinstance(dumped, dict):
+                return dumped
+        except Exception:
+            pass
+    return {
+        "artifact_id": str(getattr(artifact, "artifact_id", "") or ""),
+        "name": str(getattr(artifact, "name", "") or ""),
+        "description": str(getattr(artifact, "description", "") or ""),
+        "parts": [_part_to_dict(part) for part in getattr(artifact, "parts", []) or []],
+        "metadata": getattr(artifact, "metadata", None) or {},
+        "extensions": list(getattr(artifact, "extensions", []) or []),
+    }
+
+
 def _collect_client_event_text(event: Any) -> list[str]:
     texts: list[str] = []
     if isinstance(event, Message):
@@ -1219,6 +1278,7 @@ def _task_to_dict(task: Any) -> dict[str, Any]:
             "state": _task_state_name(_task_status_state(task)),
             "texts": _extract_message_text(getattr(getattr(task, "status", None), "message", None)),
         },
+        "artifacts": [_artifact_to_dict(artifact) for artifact in getattr(task, "artifacts", []) or []],
         "artifact_texts": _collect_task_result_text(task),
         "history_texts": _task_history_text(task),
     }
@@ -1274,6 +1334,22 @@ def _event_to_dict(event: Any) -> dict[str, Any]:
         "task_id": _task_identifier(task),
         "context_id": _task_context_id(task),
     }
+    artifact = None
+    if isinstance(event, tuple) and len(event) == 2:
+        _task, update = event
+        artifact = getattr(update, "artifact", None) if update is not None else None
+    elif hasattr(event, "HasField") and callable(getattr(event, "HasField", None)):
+        try:
+            if event.HasField("artifact_update"):
+                artifact = event.artifact_update.artifact
+        except Exception:
+            pass
+    if artifact is not None:
+        payload["artifact"] = _artifact_to_dict(artifact)
+        payload["artifact_parts"] = [_part_to_dict(part) for part in getattr(artifact, "parts", []) or []]
+        payload["artifact_metadata"] = getattr(artifact, "metadata", None) or {}
+        payload["artifact_name"] = str(getattr(artifact, "name", "") or "")
+        payload["artifact_id"] = str(getattr(artifact, "artifact_id", "") or "")
     if task is not None:
         payload["task"] = _task_to_dict(task)
     return payload
@@ -1287,14 +1363,128 @@ def _message_identifier(message: Any) -> str:
     ).strip()
 
 
-def _build_send_message_request(task_query: str) -> tuple[Any, str]:
+def _decode_base64_payload(value: str) -> bytes:
+    padding = "=" * (-len(value) % 4)
+    return base64.b64decode(value + padding)
+
+
+def _guess_media_type(path: Path) -> str:
+    guessed, _encoding = mimetypes.guess_type(str(path))
+    return guessed or "application/octet-stream"
+
+
+def _is_text_media_type(media_type: str) -> bool:
+    media_type = str(media_type or "").lower()
+    return media_type.startswith("text/") or media_type in {
+        "application/json",
+        "application/xml",
+        "application/yaml",
+        "application/x-yaml",
+    }
+
+
+def _to_proto_value(value: Any) -> Any:
+    if not _PROTOBUF_SDK:
+        return value
+    if isinstance(value, Value):
+        return value
+    proto = Value()
+    if value is None:
+        proto.null_value = 0
+    elif isinstance(value, bool):
+        proto.bool_value = value
+    elif isinstance(value, (int, float)):
+        proto.number_value = float(value)
+    elif isinstance(value, str):
+        proto.string_value = value
+    elif isinstance(value, list):
+        proto.list_value.values.extend(_to_proto_value(item) for item in value)
+    elif isinstance(value, dict):
+        proto.struct_value.CopyFrom(_to_proto_struct(value))
+    else:
+        proto.string_value = str(value)
+    return proto
+
+
+def _to_proto_struct(value: dict[str, Any]) -> Any:
+    if not _PROTOBUF_SDK:
+        return value
+    if isinstance(value, Struct):
+        return value
+    proto = Struct()
+    for key, item in value.items():
+        proto.fields[str(key)].CopyFrom(_to_proto_value(item))
+    return proto
+
+
+def _build_part_from_dict(payload: dict[str, Any]) -> Any:
+    kwargs: dict[str, Any] = {}
+    for key in ("text", "url", "filename", "media_type"):
+        value = payload.get(key)
+        if value not in (None, ""):
+            kwargs[key] = value
+    if payload.get("raw") not in (None, ""):
+        raw_value = payload["raw"]
+        kwargs["raw"] = _decode_base64_payload(raw_value) if isinstance(raw_value, str) else raw_value
+    if payload.get("data") not in (None, ""):
+        kwargs["data"] = _to_proto_value(payload["data"])
+    if payload.get("metadata") not in (None, ""):
+        kwargs["metadata"] = _to_proto_struct(payload["metadata"])
+    return Part(**kwargs)
+
+
+def _build_parts_from_file_paths(file_paths: list[str]) -> list[Any]:
+    parts: list[Any] = []
+    for raw_path in file_paths:
+        path = Path(str(raw_path)).expanduser()
+        if not path.exists() or not path.is_file():
+            raise FileNotFoundError(f"file path not found: {path}")
+        media_type = _guess_media_type(path)
+        data = path.read_bytes()
+        payload: dict[str, Any] = {
+            "filename": path.name,
+            "media_type": media_type,
+        }
+        if _is_text_media_type(media_type):
+            payload["text"] = data.decode("utf-8")
+        else:
+            payload["raw"] = data
+        parts.append(Part(**payload))
+    return parts
+
+
+def _build_message_parts(args: dict[str, Any]) -> list[Any]:
+    parts: list[Any] = []
+    task_query = str(args.get("task_query") or "").strip()
+    if task_query:
+        parts.append(Part(text=task_query))
+    raw_parts = args.get("parts") or []
+    if raw_parts:
+        if not isinstance(raw_parts, list):
+            raise ValueError("parts must be a list")
+        for item in raw_parts:
+            if not isinstance(item, dict):
+                raise ValueError("each part must be an object")
+            parts.append(_build_part_from_dict(item))
+    raw_file_paths = args.get("file_paths") or []
+    if raw_file_paths:
+        if not isinstance(raw_file_paths, list):
+            raise ValueError("file_paths must be a list")
+        parts.extend(_build_parts_from_file_paths([str(item) for item in raw_file_paths]))
+    if not parts:
+        raise ValueError("one of task_query, parts, or file_paths is required")
+    return parts
+
+
+def _build_send_message_request(args: dict[str, Any]) -> tuple[Any, str]:
+    parts = _build_message_parts(args)
     if _PROTOBUF_SDK:
         from a2a.types.a2a_pb2 import SendMessageRequest
 
         message = Message(
             role=Role.ROLE_USER,
             message_id=str(uuid.uuid4()),
-            parts=[Part(text=task_query)],
+            parts=parts,
         )
         configuration = SendMessageConfiguration(return_immediately=True)
         return SendMessageRequest(message=message, configuration=configuration), _message_identifier(message)
@@ -1302,9 +1492,58 @@ def _build_send_message_request(task_query: str) -> tuple[Any, str]:
     message = Message(
         role=Role.user,
         messageId=str(uuid.uuid4()),
-        parts=[Part(text=task_query)],
+        parts=parts,
     )
     return message, _message_identifier(message)
+
+
+def _verify_card_signatures(card_payload: dict[str, Any], args: dict[str, Any]) -> None:
+    if not args.get("verify_signature"):
+        return
+    secret = str(args.get("signature_secret") or "").strip()
+    if not secret:
+        raise ValueError("signature_secret is required when verify_signature=true")
+    signatures = card_payload.get("signatures") or []
+    if not isinstance(signatures, list) or not signatures:
+        raise ValueError("extended agent card does not include signatures")
+    protected_payload = None
+    card_signatures: list[dict[str, Any]] = []
+    for item in signatures:
+        if not isinstance(item, dict):
+            continue
+        protected = str(item.get("protected") or "").strip()
+        signature = str(item.get("signature") or "").strip()
+        header = item.get("header") or {}
+        if not protected or not signature:
+            continue
+        if protected_payload is None:
+            protected_payload = protected
+        if protected != protected_payload:
+            raise ValueError("inconsistent protected payload across signatures")
+        card_signatures.append(
+            {
+                "protected": protected,
+                "signature": signature,
+                "header": header,
+            }
+        )
+    if not protected_payload or not card_signatures:
+        raise ValueError("extended agent card does not include a usable signature")
+
+    expected_input = protected_payload.encode("utf-8")
+    matched = False
+    for item in card_signatures:
+        header = item["header"] if isinstance(item["header"], dict) else {}
+        alg = str(header.get("alg") or "HS256").strip().upper()
+        if alg != "HS256":
+            raise ValueError(f"unsupported signature alg: {alg}")
+        expected_sig = hmac.new(secret.encode("utf-8"), expected_input, hashlib.sha256).digest()
+        encoded_sig = base64.urlsafe_b64encode(expected_sig).decode("ascii").rstrip("=")
+        if hmac.compare_digest(encoded_sig, item["signature"]):
+            matched = True
+            break
+    if not matched:
+        raise ValueError("extended agent card signature verification failed")
 
 
 async def _resolve_terminal_task_from_send_event(
@@ -1693,6 +1932,8 @@ def _register_tooldiscover(ctx) -> None:
                 "peer_name": {"type": "string"},
                 "agent_address": {"type": "string"},
                 "token": {"type": "string"},
+                "verify_signature": {"type": "boolean"},
+                "signature_secret": {"type": "string"},
             },
         ),
         handler=get_extended_agent_card,
@@ -1725,10 +1966,12 @@ def _register_task_tools(ctx) -> None:
                 "peer_name": {"type": "string"},
                 "agent_address": {"type": "string"},
                 "task_query": {"type": "string"},
+                "file_paths": {"type": "array", "items": {"type": "string"}},
+                "parts": {"type": "array", "items": {"type": "object"}},
                 "token": {"type": "string"},
                 "metadata": {"type": "object"},
             },
-            ["task_query"],
+            [],
         ),
         handler=send_a2a_message,
         description="Send a remote A2A message and return task identifiers.",
@@ -1800,10 +2043,12 @@ def _register_task_tools(ctx) -> None:
                 "peer_name": {"type": "string"},
                 "agent_address": {"type": "string"},
                 "task_query": {"type": "string"},
+                "file_paths": {"type": "array", "items": {"type": "string"}},
+                "parts": {"type": "array", "items": {"type": "object"}},
                 "timeout": {"type": "number"},
                 "token": {"type": "string"},
             },
-            ["task_query"],
+            [],
         ),
         handler=call_a2a_agent_stream,
         description="Call a remote A2A agent and return collected stream events.",
@@ -1939,10 +2184,13 @@ def get_extended_agent_card(args: dict, **_: Any) -> str:
                 card = await client.get_extended_agent_card(GetExtendedAgentCardRequest())
             else:
                 card = await client.get_extended_agent_card({})
+            card_payload = _card_to_dict(card)
+            _verify_card_signatures(card_payload, args)
             return {
                 "success": True,
                 "agent_address": agent_address,
-                "extended_agent_card": _card_to_dict(card),
+                "extended_agent_card": card_payload,
+                "signature_verified": bool(args.get("verify_signature")),
             }
         finally:
             close = getattr(client, "close", None)
@@ -2265,19 +2513,16 @@ def delete_task_push_notification_config(args: dict, **_: Any) -> str:
 def send_a2a_message(args: dict, **_: Any) -> str:
     agent_address = str(args.get("agent_address") or "").strip()
     peer_name = str(args.get("peer_name") or "").strip()
-    task_query = str(args.get("task_query") or "").strip()
     if not agent_address:
         agent_address = _resolve_peer_agent_address(peer_name)
     if not agent_address:
         return _serialize_result({"success": False, "error": "agent_address (or peer_name) is required"})
-    if not task_query:
-        return _serialize_result({"success": False, "error": "task_query is required"})
     token = str(args.get("token") or "").strip() or _resolve_peer_token(peer_name) or str(os.getenv("A2A_DEFAULT_TOKEN", "")).strip()
 
     async def _run() -> dict[str, Any]:
         httpx_client, client = await _build_outbound_client(agent_address, token)
         try:
-            request, message_id = _build_send_message_request(task_query)
+            request, message_id = _build_send_message_request(args)
             async for event in client.send_message(request):
                 task = _extract_task_from_event(event)
                 task_id = _task_identifier(task)
@@ -2307,13 +2552,10 @@ def send_a2a_message(args: dict, **_: Any) -> str:
 def call_a2a_agent_stream(args: dict, **_: Any) -> str:
     agent_address = str(args.get("agent_address") or "").strip()
     peer_name = str(args.get("peer_name") or "").strip()
-    task_query = str(args.get("task_query") or "").strip()
     if not agent_address:
         agent_address = _resolve_peer_agent_address(peer_name)
     if not agent_address:
         return _serialize_result({"success": False, "error": "agent_address (or peer_name) is required"})
-    if not task_query:
-        return _serialize_result({"success": False, "error": "task_query is required"})
     token = str(args.get("token") or "").strip() or _resolve_peer_token(peer_name) or str(os.getenv("A2A_DEFAULT_TOKEN", "")).strip()
 
     async def _run() -> dict[str, Any]:
@@ -2322,7 +2564,7 @@ def call_a2a_agent_stream(args: dict, **_: Any) -> str:
         deadline = time.monotonic() + client_timeout
         httpx_client, client = await _build_outbound_client(agent_address, token)
         try:
-            request, _message_id = _build_send_message_request(task_query)
+            request, _message_id = _build_send_message_request(args)
             events: list[dict[str, Any]] = []
             terminal_task: Any | None = None
             task_id = ""
@@ -2351,6 +2593,8 @@ def call_a2a_agent_stream(args: dict, **_: Any) -> str:
                 "task_id": task_id,
                 "events": events,
                 "final_response": final_response,
+                "artifacts": [_artifact_to_dict(artifact) for artifact in getattr(terminal_task, "artifacts", []) or []] if terminal_task is not None else [],
+                "artifact_texts": _collect_task_result_text(terminal_task) if terminal_task is not None else [],
                 "task": _task_to_dict(terminal_task) if terminal_task is not None else {},
             }
         finally:
@@ -2369,13 +2613,10 @@ def call_a2a_agent_stream(args: dict, **_: Any) -> str:
 def call_a2a_agent(args: dict, **_: Any) -> str:
     agent_address = str(args.get("agent_address") or "").strip()
     peer_name = str(args.get("peer_name") or "").strip()
-    task_query = str(args.get("task_query") or "").strip()
     if not agent_address:
         agent_address = _resolve_peer_agent_address(peer_name)
     if not agent_address:
         return json.dumps({"success": False, "error": "agent_address (or peer_name) is required"})
-    if not task_query:
-        return json.dumps({"success": False, "error": "task_query is required"})
     token = str(args.get("token") or "").strip()
     if not token:
         token = _resolve_peer_token(peer_name)
@@ -2388,7 +2629,7 @@ def call_a2a_agent(args: dict, **_: Any) -> str:
         deadline = time.monotonic() + client_timeout
         httpx_client, client = await _build_outbound_client(agent_address, token)
         try:
-            request, _message_id = _build_send_message_request(task_query)
+            request, _message_id = _build_send_message_request(args)
             texts: list[str] = []
             terminal_task: Any | None = None
             async for event in client.send_message(request):
@@ -2468,9 +2709,10 @@ def register(ctx) -> None:
                     "peer_name": {"type": "string"},
                     "agent_address": {"type": "string"},
                     "task_query": {"type": "string"},
+                    "file_paths": {"type": "array", "items": {"type": "string"}},
+                    "parts": {"type": "array", "items": {"type": "object"}},
                     "token": {"type": "string"},
                 },
-                "required": ["task_query"],
             },
         },
         handler=call_a2a_agent,

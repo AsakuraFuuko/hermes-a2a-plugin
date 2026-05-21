@@ -9,6 +9,7 @@ import json
 import logging
 import mimetypes
 import os
+import tempfile
 import threading
 import time
 import uuid
@@ -1251,6 +1252,12 @@ def _part_to_user_content_parts(part: Any) -> list[dict[str, Any]]:
         path = _path_from_file_uri(url)
         if path is not None and path.exists() and path.is_file():
             media_type = media_type or _guess_media_type(path)
+            image_mime = media_type if _is_image_media_type(media_type) else _guess_image_mime_from_path(path)
+            if image_mime and _is_image_media_type(image_mime):
+                return [
+                    {"type": "text", "text": f"[Attached image: {_attachment_display_name(filename=filename or path.name, url=url)}]\nURI: {url}"},
+                    {"type": "image_url", "image_url": {"url": str(path)}},
+                ]
             try:
                 file_bytes = path.read_bytes()
             except OSError as exc:
@@ -1262,12 +1269,6 @@ def _part_to_user_content_parts(part: Any) -> list[dict[str, Any]]:
                         url=url,
                     ),
                 }]
-            image_mime = media_type if _is_image_media_type(media_type) else _guess_image_mime_from_path(path)
-            if image_mime and _is_image_media_type(image_mime):
-                return [
-                    {"type": "text", "text": f"[Attached image: {_attachment_display_name(filename=filename or path.name, url=url)}]\nURI: {url}"},
-                    {"type": "image_url", "image_url": {"url": _image_data_url(file_bytes, image_mime)}},
-                ]
             decoded = _decode_text_bytes(file_bytes, media_type)
             if decoded is not None:
                 return [{
@@ -1315,6 +1316,231 @@ def _message_to_user_content(message: Any) -> str | list[dict[str, Any]]:
     return parts
 
 
+def _materialize_data_url_for_vision(image_url: str) -> tuple[str, Path]:
+    header, _, data = str(image_url or "").partition(",")
+    mime = "image/jpeg"
+    if header.startswith("data:"):
+        mime_part = header[len("data:"):].split(";", 1)[0].strip()
+        if mime_part.startswith("image/"):
+            mime = mime_part
+    suffix = {
+        "image/png": ".png",
+        "image/gif": ".gif",
+        "image/webp": ".webp",
+        "image/jpeg": ".jpg",
+        "image/jpg": ".jpg",
+    }.get(mime, ".jpg")
+    tmp = tempfile.NamedTemporaryFile(prefix="hermes_a2a_image_", suffix=suffix, delete=False)
+    try:
+        with tmp:
+            tmp.write(base64.b64decode(data))
+    except Exception:
+        try:
+            os.unlink(tmp.name)
+        except OSError:
+            pass
+        raise
+    path = Path(tmp.name)
+    return str(path), path
+
+
+def _extract_image_paths_from_user_content(content: str | list[dict[str, Any]]) -> tuple[list[str], list[Path]]:
+    if not isinstance(content, list):
+        return [], []
+    paths: list[str] = []
+    cleanup_paths: list[Path] = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") != "image_url":
+            continue
+        image_data = part.get("image_url", {})
+        url = image_data.get("url", "") if isinstance(image_data, dict) else str(image_data or "")
+        if not url:
+            continue
+        if url.startswith("data:image/"):
+            try:
+                temp_path, cleanup_path = _materialize_data_url_for_vision(url)
+            except Exception:
+                logger.warning("Hermes A2A could not materialize data-image input for vision pre-analysis", exc_info=True)
+                continue
+            paths.append(temp_path)
+            cleanup_paths.append(cleanup_path)
+            continue
+        parsed = urlparse(url)
+        if parsed.scheme == "file":
+            path = _path_from_file_uri(url)
+            if path is not None and path.exists() and path.is_file():
+                paths.append(str(path))
+            continue
+        if parsed.scheme in {"http", "https"}:
+            paths.append(url)
+            continue
+        if not parsed.scheme:
+            path = Path(url)
+            if path.exists() and path.is_file():
+                paths.append(str(path))
+    return paths, cleanup_paths
+
+
+def _strip_image_parts_from_user_content(
+    content: str | list[dict[str, Any]],
+    *,
+    drop_attachment_text: bool = False,
+) -> str | list[dict[str, Any]]:
+    if not isinstance(content, list):
+        return content
+    filtered: list[dict[str, Any]] = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "image_url":
+            continue
+        if drop_attachment_text and part.get("type") == "text":
+            text = str(part.get("text") or "")
+            if text.startswith("[Attached image:"):
+                continue
+        filtered.append(part)
+    text_parts = [
+        str(part.get("text") or "")
+        for part in filtered
+        if isinstance(part, dict) and part.get("type") == "text"
+    ]
+    if filtered and all(isinstance(part, dict) and part.get("type") == "text" for part in filtered):
+        return "\n".join(text for text in text_parts if text).strip()
+    return filtered
+
+
+_VISION_PREANALYSIS_FAILURE_MARKERS = (
+    "The user sent an image but I couldn't quite see it this time",
+    "The user sent an image but something went wrong when I tried to look at it",
+)
+
+_VISION_RETRY_HINT_MARKER = "[If you need a closer look, use vision_analyze with image_url:"
+
+_VISION_TEMPORARILY_UNAVAILABLE_TEXT = (
+    "Image received, but vision analysis is temporarily unavailable. Please try again later.\n"
+    "已收到图片，但视觉识别暂时不可用，请稍后重试。"
+)
+
+
+def _vision_preanalysis_retry_window_seconds() -> float:
+    runtime = _load_config().get("runtime")
+    if not isinstance(runtime, dict):
+        return 15.0
+    raw = runtime.get("vision_preanalysis_retry_window_seconds")
+    if raw in (None, ""):
+        return 15.0
+    try:
+        seconds = float(raw)
+    except (TypeError, ValueError):
+        return 15.0
+    return max(seconds, 0.0)
+
+
+def _vision_preanalysis_retry_interval_seconds() -> float:
+    runtime = _load_config().get("runtime")
+    if not isinstance(runtime, dict):
+        return 0.5
+    raw = runtime.get("vision_preanalysis_retry_interval_seconds")
+    if raw in (None, ""):
+        return 0.5
+    try:
+        seconds = float(raw)
+    except (TypeError, ValueError):
+        return 0.5
+    return max(seconds, 0.0)
+
+
+def _is_vision_preanalysis_failure_text(text: str) -> bool:
+    return any(marker in text for marker in _VISION_PREANALYSIS_FAILURE_MARKERS)
+
+
+def _strip_vision_retry_hints(text: str) -> str:
+    lines = []
+    for line in str(text or "").splitlines():
+        if _VISION_RETRY_HINT_MARKER in line:
+            continue
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
+def _format_inbound_vision_summary(summary: str, user_text: str) -> str:
+    cleaned_summary = str(summary or "").strip()
+    cleaned_user_text = str(user_text or "").strip()
+    parts = [
+        "[Vision pre-analysis already completed for the attached image.]",
+        "[Use the visual summary below as the ground truth for this turn. Do not call vision_analyze again unless the user explicitly asks for a second inspection or zoom-in.]",
+    ]
+    if cleaned_summary:
+        parts.append(cleaned_summary)
+    if cleaned_user_text:
+        parts.append(cleaned_user_text)
+    return "\n\n".join(part for part in parts if part).strip()
+
+
+def _inbound_vision_ephemeral_system_prompt() -> str:
+    return (
+        "For this turn, the attached image has already been analyzed before you were called. "
+        "Treat the provided visual summary as the authoritative image content. "
+        "Do not call vision_analyze again unless the user explicitly asks you to re-check, zoom in, "
+        "or inspect a different image."
+    )
+
+
+async def _enrich_user_content_with_vision(
+    content: str | list[dict[str, Any]],
+) -> tuple[str | list[dict[str, Any]], list[Path], bool, bool]:
+    image_paths, cleanup_paths = _extract_image_paths_from_user_content(content)
+    if not image_paths:
+        return content, [], False, False
+    text_only = _strip_image_parts_from_user_content(content, drop_attachment_text=True)
+    if isinstance(text_only, list):
+        base_text = "\n".join(
+            str(part.get("text") or "")
+            for part in text_only
+            if isinstance(part, dict) and part.get("type") == "text"
+        ).strip()
+    else:
+        base_text = str(text_only or "").strip()
+
+    try:
+        from gateway.run import GatewayRunner
+
+        runner = GatewayRunner()
+    except Exception:
+        logger.warning("Hermes A2A vision pre-analysis failed; falling back to native image input", exc_info=True)
+        return content, cleanup_paths, False, False
+
+    last_text = ""
+    retry_window_seconds = _vision_preanalysis_retry_window_seconds()
+    retry_interval_seconds = _vision_preanalysis_retry_interval_seconds()
+    deadline = time.monotonic() + retry_window_seconds
+    while True:
+        try:
+            enriched_text = await runner._enrich_message_with_vision(base_text, image_paths)
+        except Exception:
+            logger.warning("Hermes A2A vision pre-analysis attempt failed; falling back to native image input", exc_info=True)
+            return content, cleanup_paths, False, False
+        cleaned_text = _strip_vision_retry_hints(str(enriched_text or ""))
+        if _is_vision_preanalysis_failure_text(str(enriched_text or "")):
+            last_text = cleaned_text
+            if time.monotonic() < deadline:
+                if retry_interval_seconds > 0:
+                    await asyncio.sleep(retry_interval_seconds)
+                continue
+            return _VISION_TEMPORARILY_UNAVAILABLE_TEXT, cleanup_paths, True, False
+        if cleaned_text:
+            # Match Hermes gateway text-routing behaviour: once vision succeeds,
+            # prefer the textual summary instead of leaving the model free to pick
+            # an unrelated OCR/tool path on the same image again.
+            return _format_inbound_vision_summary(cleaned_text, base_text), cleanup_paths, False, True
+
+    if last_text:
+        return _format_inbound_vision_summary(last_text, base_text), cleanup_paths, False, True
+    return _strip_image_parts_from_user_content(content, drop_attachment_text=True), cleanup_paths, False, False
+
+
 def _stable_inbound_session_id(context_id: str) -> str:
     prefix = _inbound_session_id_prefix()
     if not context_id:
@@ -1343,7 +1569,7 @@ def _load_session_conversation_history(session_id: str) -> list[dict[str, Any]]:
         return []
 
 
-def _make_inbound_agent(*, session_id: str) -> Any:
+def _make_inbound_agent(*, session_id: str, ephemeral_system_prompt: str | None = None) -> Any:
     from run_agent import AIAgent
     from gateway.run import _load_gateway_config, _resolve_gateway_model, _resolve_runtime_agent_kwargs, GatewayRunner
     from hermes_cli.tools_config import _get_platform_tools
@@ -1379,6 +1605,7 @@ def _make_inbound_agent(*, session_id: str) -> Any:
         verbose_logging=False,
         enabled_toolsets=enabled_toolsets or None,
         disabled_toolsets=disabled_toolsets,
+        ephemeral_system_prompt=ephemeral_system_prompt,
         session_id=session_id,
         platform=_inbound_platform_tool_key(),
         session_db=session_db,
@@ -2355,13 +2582,25 @@ class _HermesA2AExecutor(AgentExecutor):
     ) -> str:
         session_id = _stable_inbound_session_id(context_id)
         user_content = _message_to_user_content(user_message)
+        user_content, cleanup_paths, vision_hard_fail, vision_summary_ready = await _enrich_user_content_with_vision(user_content)
         if not user_content:
+            for cleanup_path in cleanup_paths:
+                with contextlib.suppress(OSError):
+                    cleanup_path.unlink()
             return fallback_text or "Hello."
+        if vision_hard_fail:
+            for cleanup_path in cleanup_paths:
+                with contextlib.suppress(OSError):
+                    cleanup_path.unlink()
+            return str(user_content).strip() or fallback_text or "Hello."
 
         history = _load_session_conversation_history(session_id)
 
         def _run_sync() -> str:
-            agent = _make_inbound_agent(session_id=session_id)
+            agent = _make_inbound_agent(
+                session_id=session_id,
+                ephemeral_system_prompt=_inbound_vision_ephemeral_system_prompt() if vision_summary_ready else None,
+            )
             try:
                 result = agent.run_conversation(
                     user_message=user_content,
@@ -2371,6 +2610,9 @@ class _HermesA2AExecutor(AgentExecutor):
                 final_response = str((result or {}).get("final_response") or "").strip()
                 return final_response or fallback_text or "Hello."
             finally:
+                for cleanup_path in cleanup_paths:
+                    with contextlib.suppress(OSError):
+                        cleanup_path.unlink()
                 session_db = getattr(agent, "_session_db", None)
                 with contextlib.suppress(Exception):
                     agent.close()

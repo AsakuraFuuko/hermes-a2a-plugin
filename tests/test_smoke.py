@@ -460,8 +460,9 @@ def test_executor_run_hermes_agent_uses_runtime_agent_path(monkeypatch):
         def close(self):
             calls["closed"] = True
 
-    def _fake_make_inbound_agent(*, session_id):
+    def _fake_make_inbound_agent(*, session_id, ephemeral_system_prompt=None):
         calls["session_id"] = session_id
+        calls["ephemeral_system_prompt"] = ephemeral_system_prompt
         return FakeAgent()
 
     monkeypatch.setattr(mod, "_make_inbound_agent", _fake_make_inbound_agent)
@@ -484,7 +485,211 @@ def test_executor_run_hermes_agent_uses_runtime_agent_path(monkeypatch):
     assert result == "agent-answer"
     assert calls["task_id"] == "task-1"
     assert calls["conversation_history"] == [{"role": "assistant", "content": "prev"}]
+    assert calls["ephemeral_system_prompt"] is None
     assert calls["closed"] is True
+
+
+def test_run_hermes_agent_prefers_vision_enrichment_for_local_images(monkeypatch):
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    calls = {}
+    png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlH0x8AAAAASUVORK5CYII="
+    )
+
+    class FakeAgent:
+        def run_conversation(self, *, user_message, conversation_history, task_id):
+            calls["user_message"] = user_message
+            calls["conversation_history"] = conversation_history
+            calls["task_id"] = task_id
+            return {"final_response": "vision-first"}
+
+        def close(self):
+            return None
+
+    async def fake_enrich(content):
+        calls["pre_enrich_content"] = content
+        return (
+            mod._format_inbound_vision_summary("[vision summary]\nA2A VISION 314159\nRED APPLE", "读图"),
+            [],
+            False,
+            True,
+        )
+
+    def _fake_make_inbound_agent(*, session_id, ephemeral_system_prompt=None):
+        calls["ephemeral_system_prompt"] = ephemeral_system_prompt
+        return FakeAgent()
+
+    monkeypatch.setattr(mod, "_make_inbound_agent", _fake_make_inbound_agent)
+    monkeypatch.setattr(mod, "_load_session_conversation_history", lambda session_id: [])
+    monkeypatch.setattr(mod, "_enrich_user_content_with_vision", fake_enrich)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        image_path = Path(tmpdir) / "test.png"
+        image_path.write_bytes(png_bytes)
+        message = mod.Message(
+            role=mod.Role.ROLE_USER,
+            message_id="m-img",
+            parts=[
+                mod.Part(text="读图"),
+                mod._build_part_from_dict({"url": image_path.as_uri(), "filename": "test.png", "media_type": "image/png"}),
+            ],
+        )
+        executor = mod._HermesA2AExecutor()
+        result = mod._run_sync_or_async(
+            lambda: executor._run_hermes_agent(
+                context_id="ctx-vision",
+                task_id="task-vision",
+                user_message=message,
+                fallback_text="读图",
+            )
+        )
+    assert result == "vision-first"
+    assert isinstance(calls["pre_enrich_content"], list)
+    assert any(part.get("type") == "image_url" for part in calls["pre_enrich_content"])
+    assert calls["user_message"].startswith("[Vision pre-analysis already completed")
+    assert "Do not call vision_analyze again" in calls["user_message"]
+    assert calls["ephemeral_system_prompt"] == mod._inbound_vision_ephemeral_system_prompt()
+
+
+def test_enrich_user_content_with_vision_materializes_data_image_and_cleans_up(monkeypatch):
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    captured = {}
+    png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlH0x8AAAAASUVORK5CYII="
+
+    class FakeRunner:
+        def __init__(self, profile_name=None):
+            captured["profile_name"] = profile_name
+
+        async def _enrich_message_with_vision(self, user_text, image_paths):
+            captured["user_text"] = user_text
+            captured["image_paths"] = list(image_paths)
+            assert len(image_paths) == 1
+            temp_path = Path(image_paths[0])
+            assert temp_path.exists()
+            captured["temp_path"] = temp_path
+            return f"[vision summary]\n{user_text}"
+
+    monkeypatch.setitem(sys.modules, "gateway.run", type("FakeGatewayRun", (), {"GatewayRunner": FakeRunner}))
+
+    result, cleanup_paths, hard_fail, summary_ready = mod._run_sync_or_async(
+        lambda: mod._enrich_user_content_with_vision(
+            [
+                {"type": "text", "text": "请读图"},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_b64}"}},
+            ]
+        )
+    )
+    assert result.startswith("[Vision pre-analysis already completed for the attached image.]")
+    assert "[vision summary]\n请读图" in result
+    assert hard_fail is False
+    assert summary_ready is True
+    assert len(cleanup_paths) == 1
+    assert cleanup_paths[0] == captured["temp_path"]
+    assert captured["temp_path"].exists() is True
+
+
+def test_strip_image_parts_from_user_content_drops_attachment_scaffold_when_requested():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    content = [
+        {"type": "text", "text": "[Attached image: test.png]\nURI: file:///tmp/test.png"},
+        {"type": "image_url", "image_url": {"url": "/tmp/test.png"}},
+        {"type": "text", "text": "请读图"},
+    ]
+    stripped = mod._strip_image_parts_from_user_content(content, drop_attachment_text=True)
+    assert stripped == "请读图"
+
+
+def test_enrich_user_content_with_vision_retries_beyond_two_attempts(monkeypatch):
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class FakeRunner:
+        def __init__(self):
+            self.calls = 0
+
+        async def _enrich_message_with_vision(self, user_text, image_paths):
+            self.calls += 1
+            if self.calls >= 3:
+                return f"[vision summary]\n{user_text}"
+            return (
+                "[The user sent an image but I couldn't quite see it this time (>_<) "
+                "You can try looking at it yourself with vision_analyze using image_url: "
+                f"{image_paths[0]}]\n\n{user_text}"
+            )
+
+    monkeypatch.setitem(sys.modules, "gateway.run", type("FakeGatewayRun", (), {"GatewayRunner": FakeRunner}))
+    monkeypatch.setattr(mod, "_vision_preanalysis_retry_window_seconds", lambda: 5.0)
+    monkeypatch.setattr(mod, "_vision_preanalysis_retry_interval_seconds", lambda: 0.0)
+
+    result, cleanup_paths, hard_fail, summary_ready = mod._run_sync_or_async(
+        lambda: mod._enrich_user_content_with_vision(
+            [
+                {"type": "text", "text": "请读图"},
+                {"type": "image_url", "image_url": {"url": "/tmp/hermes-a2a-vision-test.png"}},
+            ]
+        )
+    )
+    assert hard_fail is False
+    assert result.startswith("[Vision pre-analysis already completed for the attached image.]")
+    assert "[vision summary]\n请读图" in result
+    assert summary_ready is True
+    assert cleanup_paths == []
+
+
+def test_enrich_user_content_with_vision_hard_fails_after_retry_window(monkeypatch):
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class FakeRunner:
+        async def _enrich_message_with_vision(self, user_text, image_paths):
+            return (
+                "[The user sent an image but I couldn't quite see it this time (>_<) "
+                "You can try looking at it yourself with vision_analyze using image_url: "
+                f"{image_paths[0]}]\n\n{user_text}"
+            )
+
+    monkeypatch.setitem(sys.modules, "gateway.run", type("FakeGatewayRun", (), {"GatewayRunner": FakeRunner}))
+    monkeypatch.setattr(mod, "_vision_preanalysis_retry_window_seconds", lambda: 0.0)
+    monkeypatch.setattr(mod, "_vision_preanalysis_retry_interval_seconds", lambda: 0.0)
+
+    result, cleanup_paths, hard_fail, summary_ready = mod._run_sync_or_async(
+        lambda: mod._enrich_user_content_with_vision(
+            [
+                {"type": "text", "text": "请读图"},
+                {"type": "image_url", "image_url": {"url": "/tmp/hermes-a2a-vision-test.png"}},
+            ]
+        )
+    )
+    assert hard_fail is True
+    assert result == mod._VISION_TEMPORARILY_UNAVAILABLE_TEXT
+    assert summary_ready is False
+    assert cleanup_paths == []
 
 
 def test_verify_card_signatures_accepts_valid_hs256_signature():

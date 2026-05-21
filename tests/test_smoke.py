@@ -383,6 +383,110 @@ def test_executor_builds_messages_from_context_history():
     ]
 
 
+def test_part_to_dict_and_build_message_parts_support_file_parts_on_pydantic_sdk():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "sample.txt"
+        path.write_text("file-body", encoding="utf-8")
+        parts = mod._build_message_parts(
+            {
+                "task_query": "hello",
+                "file_paths": [str(path)],
+                "parts": [
+                    {"url": "https://example.com/a.png", "filename": "a.png", "media_type": "image/png"},
+                    {"raw": base64.b64encode(b"raw-body").decode("ascii"), "filename": "raw.bin"},
+                    {"data": {"k": "v"}, "metadata": {"m": 1}},
+                ],
+            }
+        )
+    dumped = [mod._part_to_dict(part) for part in parts]
+    assert dumped[0]["text"] == "hello"
+    assert any(part.get("text") == "file-body" for part in dumped)
+    assert any(part.get("url") == "https://example.com/a.png" for part in dumped)
+    assert any(part.get("raw") for part in dumped)
+    assert any(part.get("data") == {"k": "v"} for part in dumped)
+
+
+def test_message_to_user_content_handles_remote_images_and_binary_files():
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    image_message = mod.Message(
+        role=mod.Role.ROLE_USER,
+        message_id="m-image",
+        parts=[mod._build_part_from_dict({"url": "https://example.com/cat.png", "filename": "cat.png", "media_type": "image/png"})],
+    )
+    image_content = mod._message_to_user_content(image_message)
+    assert isinstance(image_content, list)
+    assert any(part.get("type") == "image_url" for part in image_content)
+
+    binary_message = mod.Message(
+        role=mod.Role.ROLE_USER,
+        message_id="m-bin",
+        parts=[mod._build_part_from_dict({"raw": base64.b64encode(b"\x00\x01\x02").decode("ascii"), "filename": "blob.bin", "media_type": "application/octet-stream"})],
+    )
+    binary_content = mod._message_to_user_content(binary_message)
+    assert isinstance(binary_content, str)
+    assert "Binary file omitted" in binary_content
+
+
+def test_executor_run_hermes_agent_uses_runtime_agent_path(monkeypatch):
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    calls = {}
+
+    class FakeAgent:
+        def run_conversation(self, *, user_message, conversation_history, task_id):
+            calls["user_message"] = user_message
+            calls["conversation_history"] = conversation_history
+            calls["task_id"] = task_id
+            return {"final_response": "agent-answer"}
+
+        def close(self):
+            calls["closed"] = True
+
+    def _fake_make_inbound_agent(*, session_id):
+        calls["session_id"] = session_id
+        return FakeAgent()
+
+    monkeypatch.setattr(mod, "_make_inbound_agent", _fake_make_inbound_agent)
+    monkeypatch.setattr(mod, "_load_session_conversation_history", lambda session_id: [{"role": "assistant", "content": "prev"}])
+
+    message = mod.Message(
+        role=mod.Role.ROLE_USER,
+        message_id="m1",
+        parts=[mod.Part(text="hello")],
+    )
+    executor = mod._HermesA2AExecutor()
+    result = mod._run_sync_or_async(
+        lambda: executor._run_hermes_agent(
+            context_id="ctx-1",
+            task_id="task-1",
+            user_message=message,
+            fallback_text="hello",
+        )
+    )
+    assert result == "agent-answer"
+    assert calls["task_id"] == "task-1"
+    assert calls["conversation_history"] == [{"role": "assistant", "content": "prev"}]
+    assert calls["closed"] is True
+
+
 def test_verify_card_signatures_accepts_valid_hs256_signature():
     sys.path.insert(0, "/root/.hermes/hermes-agent")
     root = Path(__file__).resolve().parents[1]

@@ -15,6 +15,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import unquote, urlparse
 
 import httpx
 from google.protobuf import json_format
@@ -236,6 +237,85 @@ def _inbound_llm_timeout_seconds() -> float | None:
     except (TypeError, ValueError):
         return None
     return timeout if timeout > 0 else None
+
+
+def _inbound_session_id_prefix() -> str:
+    runtime = _load_config().get("runtime")
+    if not isinstance(runtime, dict):
+        return "a2a-inbound"
+    prefix = str(runtime.get("session_id_prefix") or "").strip()
+    return prefix or "a2a-inbound"
+
+
+def _inbound_use_main_toolsets() -> bool:
+    runtime = _load_config().get("runtime")
+    if not isinstance(runtime, dict):
+        return True
+    raw = runtime.get("use_main_toolsets", True)
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _inbound_platform_tool_key() -> str:
+    runtime = _load_config().get("runtime")
+    if not isinstance(runtime, dict):
+        return "api_server"
+    value = str(runtime.get("platform_tool_key") or "").strip()
+    return value or "api_server"
+
+
+def _inbound_enabled_toolsets() -> list[str]:
+    runtime = _load_config().get("runtime")
+    if not isinstance(runtime, dict):
+        return []
+    enabled = runtime.get("enabled_toolsets") or []
+    if not isinstance(enabled, list):
+        return []
+    return [str(item).strip() for item in enabled if str(item).strip()]
+
+
+def _inbound_disabled_toolsets() -> list[str]:
+    runtime = _load_config().get("runtime")
+    if not isinstance(runtime, dict):
+        return []
+    disabled = runtime.get("disabled_toolsets") or []
+    if not isinstance(disabled, list):
+        return []
+    return [str(item).strip() for item in disabled if str(item).strip()]
+
+
+def _inbound_skip_memory() -> bool:
+    runtime = _load_config().get("runtime")
+    if not isinstance(runtime, dict):
+        return False
+    raw = runtime.get("skip_memory", False)
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _inbound_skip_context_files() -> bool:
+    runtime = _load_config().get("runtime")
+    if not isinstance(runtime, dict):
+        return False
+    raw = runtime.get("skip_context_files", False)
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _inbound_max_iterations() -> int:
+    runtime = _load_config().get("runtime")
+    if isinstance(runtime, dict):
+        raw = runtime.get("max_iterations")
+        try:
+            value = int(raw)
+            if value > 0:
+                return value
+        except (TypeError, ValueError):
+            pass
+    return 24
 
 
 def _outbound_client_timeout_seconds() -> float:
@@ -1075,6 +1155,241 @@ def _extract_artifact_text(artifact: Artifact | None) -> list[str]:
     return texts
 
 
+def _extract_part_file(part: Any) -> dict[str, Any] | None:
+    if part is None:
+        return None
+    if _PROTOBUF_SDK:
+        payload: dict[str, Any] = {}
+        url = getattr(part, "url", None)
+        filename = getattr(part, "filename", None)
+        media_type = getattr(part, "media_type", None)
+        raw = getattr(part, "raw", None)
+        if url not in (None, ""):
+            payload["uri"] = str(url)
+        if filename not in (None, ""):
+            payload["name"] = str(filename)
+        if media_type not in (None, ""):
+            payload["mimeType"] = str(media_type)
+        if raw not in (None, b""):
+            payload["bytes"] = base64.b64encode(bytes(raw)).decode("ascii")
+        return payload or None
+
+    root = getattr(part, "root", None)
+    file_obj = getattr(root, "file", None) if root is not None else None
+    if file_obj is not None:
+        payload = {}
+        uri = getattr(file_obj, "uri", None)
+        if uri not in (None, ""):
+            payload["uri"] = str(uri)
+        name = getattr(file_obj, "name", None)
+        if name not in (None, ""):
+            payload["name"] = str(name)
+        mime_type = getattr(file_obj, "mime_type", None)
+        if mime_type not in (None, ""):
+            payload["mimeType"] = str(mime_type)
+        raw_bytes = getattr(file_obj, "bytes", None)
+        if raw_bytes not in (None, ""):
+            payload["bytes"] = str(raw_bytes)
+        return payload or None
+
+    dumped = _part_to_dict(part)
+    file_payload = dumped.get("file")
+    return file_payload if isinstance(file_payload, dict) and file_payload else None
+
+
+def _part_to_user_content_parts(part: Any) -> list[dict[str, Any]]:
+    text = _extract_part_text(part).strip()
+    if text:
+        return [{"type": "text", "text": text}]
+
+    file_payload = _extract_part_file(part)
+    if not file_payload:
+        dumped = _part_to_dict(part)
+        data_payload = dumped.get("data")
+        if data_payload not in (None, ""):
+            return [{"type": "text", "text": json.dumps(data_payload, ensure_ascii=False)}]
+        return []
+
+    filename = str(file_payload.get("name") or "").strip() or None
+    url = str(file_payload.get("uri") or "").strip() or None
+    media_type = str(file_payload.get("mimeType") or "").strip() or None
+    raw_b64 = str(file_payload.get("bytes") or "").strip()
+    raw_bytes = b""
+    if raw_b64:
+        try:
+            raw_bytes = _decode_base64_payload(raw_b64)
+        except Exception:
+            raw_bytes = base64.b64decode(raw_b64)
+
+    if raw_bytes:
+        image_mime = media_type if _is_image_media_type(media_type) else _guess_image_mime_from_path(Path(filename or "")) if filename else None
+        if image_mime and _is_image_media_type(image_mime):
+            return [
+                {"type": "text", "text": f"[Attached image: {_attachment_display_name(filename=filename, url=url)}]" + (f"\nURI: {url}" if url else "")},
+                {"type": "image_url", "image_url": {"url": _image_data_url(raw_bytes, image_mime)}},
+            ]
+        decoded = _decode_text_bytes(raw_bytes, media_type)
+        if decoded is not None:
+            return [{"type": "text", "text": _format_attachment_text(body=decoded, filename=filename, url=url)}]
+        return [{
+            "type": "text",
+            "text": _format_attachment_text(
+                body=f"[Binary file omitted: {len(raw_bytes)} bytes, mime={media_type or 'unknown'}]",
+                filename=filename,
+                url=url,
+            ),
+        }]
+
+    if url:
+        url_path = Path(urlparse(url).path or "")
+        image_mime = media_type if _is_image_media_type(media_type) else _guess_image_mime_from_path(url_path)
+        if image_mime and _is_image_media_type(image_mime) and urlparse(url).scheme in {"http", "https", "data"}:
+            return [
+                {"type": "text", "text": f"[Attached image: {_attachment_display_name(filename=filename, url=url)}]\nURI: {url}"},
+                {"type": "image_url", "image_url": {"url": url}},
+            ]
+        path = _path_from_file_uri(url)
+        if path is not None and path.exists() and path.is_file():
+            media_type = media_type or _guess_media_type(path)
+            try:
+                file_bytes = path.read_bytes()
+            except OSError as exc:
+                return [{
+                    "type": "text",
+                    "text": _format_attachment_text(
+                        body=f"[Could not read attached file: {exc}]",
+                        filename=filename,
+                        url=url,
+                    ),
+                }]
+            image_mime = media_type if _is_image_media_type(media_type) else _guess_image_mime_from_path(path)
+            if image_mime and _is_image_media_type(image_mime):
+                return [
+                    {"type": "text", "text": f"[Attached image: {_attachment_display_name(filename=filename or path.name, url=url)}]\nURI: {url}"},
+                    {"type": "image_url", "image_url": {"url": _image_data_url(file_bytes, image_mime)}},
+                ]
+            decoded = _decode_text_bytes(file_bytes, media_type)
+            if decoded is not None:
+                return [{
+                    "type": "text",
+                    "text": _format_attachment_text(
+                        body=decoded,
+                        filename=filename or path.name,
+                        url=url,
+                    ),
+                }]
+            return [{
+                "type": "text",
+                "text": _format_attachment_text(
+                    body=f"[Binary file omitted: {len(file_bytes)} bytes, mime={media_type or 'unknown'}]",
+                    filename=filename or path.name,
+                    url=url,
+                ),
+            }]
+
+        return [{
+            "type": "text",
+            "text": _format_attachment_text(
+                body="[Resource link only; Hermes cannot read non-file A2A resource URIs directly.]",
+                filename=filename,
+                url=url,
+            ),
+        }]
+
+    return []
+
+
+def _message_to_user_content(message: Any) -> str | list[dict[str, Any]]:
+    parts: list[dict[str, Any]] = []
+    text_parts: list[str] = []
+    for part in getattr(message, "parts", []) or []:
+        converted = _part_to_user_content_parts(part)
+        for item in converted:
+            parts.append(item)
+            if item.get("type") == "text":
+                text_parts.append(str(item.get("text") or ""))
+    if not parts:
+        return ""
+    if all(part.get("type") == "text" for part in parts):
+        return "\n".join(text for text in text_parts if text).strip()
+    return parts
+
+
+def _stable_inbound_session_id(context_id: str) -> str:
+    prefix = _inbound_session_id_prefix()
+    if not context_id:
+        return f"{prefix}:{uuid.uuid4()}"
+    digest = hashlib.sha256(context_id.encode("utf-8")).hexdigest()[:24]
+    return f"{prefix}:{digest}"
+
+
+def _load_session_conversation_history(session_id: str) -> list[dict[str, Any]]:
+    if not session_id:
+        return []
+    try:
+        from hermes_state import SessionDB
+
+        db = SessionDB()
+        try:
+            history = db.get_messages_as_conversation(session_id) or []
+        finally:
+            close = getattr(db, "close", None)
+            if callable(close):
+                with contextlib.suppress(Exception):
+                    close()
+        return [msg for msg in history if msg.get("role") != "session_meta"]
+    except Exception:
+        logger.debug("Failed to load Hermes session conversation history for %s", session_id, exc_info=True)
+        return []
+
+
+def _make_inbound_agent(*, session_id: str) -> Any:
+    from run_agent import AIAgent
+    from gateway.run import _load_gateway_config, _resolve_gateway_model, _resolve_runtime_agent_kwargs, GatewayRunner
+    from hermes_cli.tools_config import _get_platform_tools
+
+    user_config = _load_gateway_config()
+    runtime_kwargs = _resolve_runtime_agent_kwargs()
+    model = _resolve_gateway_model(user_config)
+    reasoning_config = GatewayRunner._load_reasoning_config()
+    service_tier = GatewayRunner._load_service_tier()
+    fallback_model = GatewayRunner._load_fallback_model()
+
+    enabled_toolsets: list[str]
+    if _inbound_use_main_toolsets():
+        enabled_toolsets = sorted(_get_platform_tools(user_config, _inbound_platform_tool_key()))
+    else:
+        enabled_toolsets = []
+    enabled_toolsets = sorted(set(enabled_toolsets) | set(_inbound_enabled_toolsets()))
+    disabled_toolsets = _inbound_disabled_toolsets() or ((user_config.get("agent") or {}).get("disabled_toolsets") or None)
+
+    session_db = None
+    try:
+        from hermes_state import SessionDB
+
+        session_db = SessionDB()
+    except Exception:
+        logger.debug("Hermes session DB unavailable for A2A inbound agent", exc_info=True)
+
+    return AIAgent(
+        model=model,
+        **runtime_kwargs,
+        max_iterations=_inbound_max_iterations(),
+        quiet_mode=True,
+        verbose_logging=False,
+        enabled_toolsets=enabled_toolsets or None,
+        disabled_toolsets=disabled_toolsets,
+        session_id=session_id,
+        platform=_inbound_platform_tool_key(),
+        session_db=session_db,
+        fallback_model=fallback_model,
+        reasoning_config=reasoning_config,
+        service_tier=service_tier,
+        skip_memory=_inbound_skip_memory(),
+        skip_context_files=_inbound_skip_context_files(),
+    )
+
+
 def _part_to_dict(part: Any) -> dict[str, Any]:
     if part is None:
         return {}
@@ -1087,7 +1402,24 @@ def _part_to_dict(part: Any) -> dict[str, Any]:
         try:
             dumped = part.model_dump(by_alias=True)
             if isinstance(dumped, dict):
-                return dumped
+                payload: dict[str, Any] = {}
+                if dumped.get("text") not in (None, ""):
+                    payload["text"] = dumped.get("text")
+                file_payload = dumped.get("file")
+                if isinstance(file_payload, dict):
+                    if file_payload.get("uri") not in (None, ""):
+                        payload["url"] = file_payload.get("uri")
+                    if file_payload.get("name") not in (None, ""):
+                        payload["filename"] = file_payload.get("name")
+                    if file_payload.get("mimeType") not in (None, ""):
+                        payload["media_type"] = file_payload.get("mimeType")
+                    if file_payload.get("bytes") not in (None, ""):
+                        payload["raw"] = file_payload.get("bytes")
+                if dumped.get("data") not in (None, ""):
+                    payload["data"] = dumped.get("data")
+                if dumped.get("metadata") not in (None, "", {}):
+                    payload["metadata"] = dumped.get("metadata")
+                return payload or dumped
         except Exception:
             pass
     data = getattr(part, "data", None)
@@ -1462,6 +1794,98 @@ def _is_text_media_type(media_type: str) -> bool:
     }
 
 
+def _is_image_media_type(media_type: str | None) -> bool:
+    mime = str(media_type or "").split(";", 1)[0].strip().lower()
+    return mime.startswith("image/")
+
+
+def _guess_image_mime_from_path(path: Path) -> str | None:
+    suffix = path.suffix.lower()
+    return {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".gif": "image/gif",
+        ".webp": "image/webp",
+        ".bmp": "image/bmp",
+        ".svg": "image/svg+xml",
+    }.get(suffix)
+
+
+def _image_data_url(data: bytes, mime_type: str) -> str:
+    return f"data:{mime_type};base64,{base64.b64encode(data).decode('ascii')}"
+
+
+def _path_from_file_uri(uri: str) -> Path | None:
+    raw = (uri or "").strip()
+    if not raw:
+        return None
+
+    parsed = urlparse(raw)
+    if parsed.scheme and parsed.scheme != "file":
+        return None
+
+    if parsed.scheme == "file":
+        if parsed.netloc and parsed.netloc not in {"", "localhost"}:
+            return None
+        path_text = unquote(parsed.path or "")
+    else:
+        path_text = unquote(raw)
+
+    if len(path_text) >= 3 and path_text[0] == "/" and path_text[2] == ":" and path_text[1].isalpha():
+        drive = path_text[1].lower()
+        rest = path_text[3:].lstrip("/\\").replace("\\", "/")
+        return Path("/mnt") / drive / rest
+    if len(path_text) >= 2 and path_text[1] == ":" and path_text[0].isalpha():
+        drive = path_text[0].lower()
+        rest = path_text[2:].lstrip("/\\").replace("\\", "/")
+        return Path("/mnt") / drive / rest
+
+    return Path(path_text)
+
+
+def _decode_text_bytes(data: bytes, media_type: str | None) -> str | None:
+    if b"\x00" in data and not _is_text_media_type(media_type or ""):
+        return None
+    for encoding in ("utf-8-sig", "utf-8", "latin-1"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def _attachment_display_name(filename: str | None = None, url: str | None = None) -> str:
+    raw_filename = str(filename or "").strip()
+    if raw_filename:
+        return raw_filename
+    raw_url = str(url or "").strip()
+    if not raw_url:
+        return "resource"
+    parsed = urlparse(raw_url)
+    candidate = parsed.path if parsed.scheme else raw_url
+    return Path(unquote(candidate)).name or raw_url or "resource"
+
+
+def _format_attachment_text(
+    *,
+    body: str,
+    filename: str | None = None,
+    url: str | None = None,
+    note: str | None = None,
+) -> str:
+    display = _attachment_display_name(filename=filename, url=url)
+    header = f"[Attached file: {display}]"
+    if note:
+        header += f" ({note})"
+    lines = [header]
+    if url:
+        lines.append(f"URI: {url}")
+    lines.append("")
+    lines.append(body)
+    return "\n".join(lines)
+
+
 def _to_proto_value(value: Any) -> Any:
     if not _PROTOBUF_SDK:
         return value
@@ -1497,6 +1921,37 @@ def _to_proto_struct(value: dict[str, Any]) -> Any:
 
 
 def _build_part_from_dict(payload: dict[str, Any]) -> Any:
+    if not _PROTOBUF_SDK:
+        if payload.get("text") not in (None, ""):
+            part_payload: dict[str, Any] = {"text": str(payload.get("text"))}
+            if payload.get("metadata") not in (None, ""):
+                part_payload["metadata"] = payload.get("metadata")
+            return Part(**part_payload)
+        if payload.get("raw") not in (None, "") or payload.get("url") not in (None, ""):
+            file_payload: dict[str, Any] = {}
+            filename = str(payload.get("filename") or "").strip() or None
+            media_type = str(payload.get("media_type") or "").strip() or None
+            if payload.get("raw") not in (None, ""):
+                raw_value = payload["raw"]
+                raw_bytes = _decode_base64_payload(raw_value) if isinstance(raw_value, str) else bytes(raw_value)
+                file_payload["bytes"] = base64.b64encode(raw_bytes).decode("ascii")
+            elif payload.get("url") not in (None, ""):
+                file_payload["uri"] = str(payload.get("url"))
+            if filename:
+                file_payload["name"] = filename
+            if media_type:
+                file_payload["mimeType"] = media_type
+            part_payload = {"file": file_payload}
+            if payload.get("metadata") not in (None, ""):
+                part_payload["metadata"] = payload.get("metadata")
+            return Part(**part_payload)
+        if payload.get("data") not in (None, ""):
+            part_payload = {"data": payload.get("data")}
+            if payload.get("metadata") not in (None, ""):
+                part_payload["metadata"] = payload.get("metadata")
+            return Part(**part_payload)
+        raise ValueError("part payload must contain text, file, or data")
+
     kwargs: dict[str, Any] = {}
     for key in ("text", "url", "filename", "media_type"):
         value = payload.get(key)
@@ -1520,15 +1975,12 @@ def _build_parts_from_file_paths(file_paths: list[str]) -> list[Any]:
             raise FileNotFoundError(f"file path not found: {path}")
         media_type = _guess_media_type(path)
         data = path.read_bytes()
-        payload: dict[str, Any] = {
-            "filename": path.name,
-            "media_type": media_type,
-        }
+        payload: dict[str, Any] = {"filename": path.name, "media_type": media_type}
         if _is_text_media_type(media_type):
             payload["text"] = data.decode("utf-8")
         else:
             payload["raw"] = data
-        parts.append(Part(**payload))
+        parts.append(_build_part_from_dict(payload))
     return parts
 
 
@@ -1857,8 +2309,12 @@ class _HermesA2AExecutor(AgentExecutor):
         )
         await updater.start_work(message=updater.new_agent_message([Part(text="Working...")]))
 
-        messages = await self._build_messages(context, user_input)
-        text = await self._answer(user_input, messages)
+        text = await self._run_hermes_agent(
+            context_id=str(context_id),
+            task_id=str(task_id),
+            user_message=user_message,
+            fallback_text=user_input,
+        )
         await updater.add_artifact(
             parts=[Part(text=text)],
             name="response",
@@ -1888,6 +2344,57 @@ class _HermesA2AExecutor(AgentExecutor):
         if user_input:
             messages.append({"role": "user", "content": user_input})
         return messages
+
+    async def _run_hermes_agent(
+        self,
+        *,
+        context_id: str,
+        task_id: str,
+        user_message: Any,
+        fallback_text: str,
+    ) -> str:
+        session_id = _stable_inbound_session_id(context_id)
+        user_content = _message_to_user_content(user_message)
+        if not user_content:
+            return fallback_text or "Hello."
+
+        history = _load_session_conversation_history(session_id)
+
+        def _run_sync() -> str:
+            agent = _make_inbound_agent(session_id=session_id)
+            try:
+                result = agent.run_conversation(
+                    user_message=user_content,
+                    conversation_history=history,
+                    task_id=task_id,
+                )
+                final_response = str((result or {}).get("final_response") or "").strip()
+                return final_response or fallback_text or "Hello."
+            finally:
+                session_db = getattr(agent, "_session_db", None)
+                with contextlib.suppress(Exception):
+                    agent.close()
+                if session_db is not None:
+                    close = getattr(session_db, "close", None)
+                    if callable(close):
+                        with contextlib.suppress(Exception):
+                            close()
+
+        try:
+            return await asyncio.to_thread(_run_sync)
+        except Exception as exc:
+            logger.warning("Hermes A2A inbound agent failed for context %s: %s", context_id or task_id, exc, exc_info=True)
+            if self._llm is not None and fallback_text:
+                try:
+                    result = await self._llm.acomplete(
+                        messages=[{"role": "user", "content": fallback_text}],
+                        purpose="a2a-inbound-fallback",
+                        timeout=_inbound_llm_timeout_seconds(),
+                    )
+                    return str(result.text or "").strip() or fallback_text
+                except Exception:
+                    pass
+            return fallback_text or "Hello."
 
     async def _answer(self, user_input: str, messages: list[dict[str, str]] | None = None) -> str:
         if not user_input:

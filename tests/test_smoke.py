@@ -795,6 +795,210 @@ def test_call_a2a_agent_stream_returns_events_and_final_response():
     assert payload["events"][0]["type"] == "task"
 
 
+def test_call_a2a_agent_uses_peer_token_env_from_dotenv_when_env_missing(monkeypatch, tmp_path):
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    hermes_home = tmp_path / "hermes-home"
+    hermes_home.mkdir()
+    (hermes_home / ".env").write_text("XIAOXIA_A2A_TOKEN=dotenv-token-123\n", encoding="utf-8")
+    plugin_dir = hermes_home / "plugins" / "hermes_a2a"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "config.yaml").write_text(
+        "peers:\n"
+        "  - name: xiaoxia\n"
+        "    url: http://127.0.0.1:18800\n"
+        "    token_env: XIAOXIA_A2A_TOKEN\n",
+        encoding="utf-8",
+    )
+
+    captured: dict[str, str] = {}
+
+    completed_task = mod.Task(
+        id="task-dotenv-token-1",
+        context_id="ctx-dotenv-token-1",
+        status=mod.TaskStatus(
+            state=mod.TaskState.TASK_STATE_COMPLETED,
+            message=mod.Message(
+                role=mod.Role.ROLE_AGENT,
+                message_id="m-agent-dotenv-token-1",
+                parts=[mod.Part(text="ok")],
+            ),
+        ),
+        artifacts=[mod.Artifact(parts=[mod.Part(text="ok")])],
+    )
+
+    class FakeClient:
+        async def send_message(self, request):
+            yield completed_task
+
+        async def close(self):
+            return None
+
+    class FakeHttpxClient:
+        async def aclose(self):
+            return None
+
+    async def fake_build_outbound_client(agent_address, token):
+        captured["agent_address"] = agent_address
+        captured["token"] = token
+        return FakeHttpxClient(), FakeClient()
+
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.delenv("XIAOXIA_A2A_TOKEN", raising=False)
+    mod._build_outbound_client = fake_build_outbound_client
+
+    payload = mod.json.loads(
+        mod.call_a2a_agent(
+            {
+                "peer_name": "xiaoxia",
+                "task_query": "hello",
+            }
+        )
+    )
+
+    assert payload["success"] is True
+    assert captured["agent_address"] == "http://127.0.0.1:18800"
+    assert captured["token"] == "dotenv-token-123"
+
+
+def test_call_a2a_agent_stream_uses_peer_token_env_from_dotenv_when_env_missing(monkeypatch, tmp_path):
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    hermes_home = tmp_path / "hermes-home"
+    hermes_home.mkdir()
+    (hermes_home / ".env").write_text("XIAOXIA_A2A_TOKEN=dotenv-token-stream-123\n", encoding="utf-8")
+    plugin_dir = hermes_home / "plugins" / "hermes_a2a"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "config.yaml").write_text(
+        "peers:\n"
+        "  - name: xiaoxia\n"
+        "    url: http://127.0.0.1:18800\n"
+        "    token_env: XIAOXIA_A2A_TOKEN\n",
+        encoding="utf-8",
+    )
+
+    captured: dict[str, str] = {}
+
+    completed_task = mod.Task(
+        id="task-dotenv-token-stream-1",
+        context_id="ctx-dotenv-token-stream-1",
+        status=mod.TaskStatus(
+            state=mod.TaskState.TASK_STATE_COMPLETED,
+            message=mod.Message(
+                role=mod.Role.ROLE_AGENT,
+                message_id="m-agent-dotenv-token-stream-1",
+                parts=[mod.Part(text="ok")],
+            ),
+        ),
+        artifacts=[mod.Artifact(parts=[mod.Part(text="ok")])],
+    )
+
+    class FakeClient:
+        async def send_message(self, request):
+            yield completed_task
+
+        async def close(self):
+            return None
+
+    class FakeHttpxClient:
+        async def aclose(self):
+            return None
+
+    async def fake_build_outbound_client(agent_address, token):
+        captured["agent_address"] = agent_address
+        captured["token"] = token
+        return FakeHttpxClient(), FakeClient()
+
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.delenv("XIAOXIA_A2A_TOKEN", raising=False)
+    mod._build_outbound_client = fake_build_outbound_client
+
+    payload = mod.json.loads(
+        mod.call_a2a_agent_stream(
+            {
+                "peer_name": "xiaoxia",
+                "task_query": "hello",
+            }
+        )
+    )
+
+    assert payload["success"] is True
+    assert captured["agent_address"] == "http://127.0.0.1:18800"
+    assert captured["token"] == "dotenv-token-stream-123"
+
+
+def test_call_a2a_agent_does_not_use_global_default_token_without_peer_match(monkeypatch, tmp_path):
+    sys.path.insert(0, "/root/.hermes/hermes-agent")
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("a2a_plugin", root / "__init__.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    hermes_home = tmp_path / "hermes-home"
+    hermes_home.mkdir()
+    (hermes_home / ".env").write_text("A2A_DEFAULT_TOKEN=should-not-be-used\n", encoding="utf-8")
+
+    captured: dict[str, str] = {}
+
+    completed_task = mod.Task(
+        id="task-no-default-token-1",
+        context_id="ctx-no-default-token-1",
+        status=mod.TaskStatus(
+            state=mod.TaskState.TASK_STATE_COMPLETED,
+            message=mod.Message(
+                role=mod.Role.ROLE_AGENT,
+                message_id="m-agent-no-default-token-1",
+                parts=[mod.Part(text="ok")],
+            ),
+        ),
+        artifacts=[mod.Artifact(parts=[mod.Part(text="ok")])],
+    )
+
+    class FakeClient:
+        async def send_message(self, request):
+            yield completed_task
+
+        async def close(self):
+            return None
+
+    class FakeHttpxClient:
+        async def aclose(self):
+            return None
+
+    async def fake_build_outbound_client(agent_address, token):
+        captured["agent_address"] = agent_address
+        captured["token"] = token
+        return FakeHttpxClient(), FakeClient()
+
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.delenv("A2A_DEFAULT_TOKEN", raising=False)
+    mod._build_outbound_client = fake_build_outbound_client
+
+    payload = mod.json.loads(
+        mod.call_a2a_agent(
+            {
+                "agent_address": "http://127.0.0.1:19999",
+                "task_query": "hello",
+            }
+        )
+    )
+
+    assert payload["success"] is True
+    assert captured["agent_address"] == "http://127.0.0.1:19999"
+    assert captured["token"] == ""
+
+
 def test_get_extended_agent_card_requires_target():
     sys.path.insert(0, "/root/.hermes/hermes-agent")
     root = Path(__file__).resolve().parents[1]

@@ -118,8 +118,39 @@ _STATE: dict[str, Any] = {}
 _STATE_LOCK = threading.Lock()
 
 
+
+
+def _ensure_a2a_platform_registered() -> None:
+    try:
+        from gateway.platform_registry import PlatformEntry, platform_registry
+
+        if platform_registry.is_registered("a2a"):
+            return
+        platform_registry.register(
+            PlatformEntry(
+                name="a2a",
+                label="A2A",
+                adapter_factory=lambda cfg: _HermesA2AAdapter(cfg),
+                check_fn=lambda: not (_require_bearer_auth() and _fail_start_without_token() and not _get_token()),
+                validate_config=lambda cfg: not (_require_bearer_auth() and _fail_start_without_token() and not _get_token()),
+                setup_fn=lambda: None,
+                required_env=["HERMES_A2A_TOKEN"],
+                install_hint="Install the official a2a-sdk[http-server] dependency.",
+                max_message_length=32768,
+                allow_update_command=False,
+                platform_hint="You are using the Hermes A2A platform.",
+            )
+        )
+    except Exception:
+        logger.debug("Failed to pre-register A2A platform", exc_info=True)
+
+
 def _plugin_root() -> Path:
     return Path(__file__).resolve().parent
+
+
+def _normalize_agent_address(value: str) -> str:
+    return str(value or "").strip().rstrip("/")
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
@@ -138,6 +169,30 @@ def _load_yaml(path: Path) -> dict[str, Any]:
 
 def _load_config() -> dict[str, Any]:
     return _load_yaml(get_hermes_home() / "plugins" / "hermes_a2a" / "config.yaml")
+
+
+def _get_env_value(name: str) -> str:
+    value = str(os.getenv(name, "")).strip()
+    if value:
+        return value
+
+    env_path = get_hermes_home() / ".env"
+    if not env_path.exists():
+        return ""
+
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, raw_value = line.partition("=")
+            if key.strip() != name:
+                continue
+            return raw_value.strip().strip("\"'")
+    except Exception:
+        return ""
+
+    return ""
 
 
 def _get_cfg(section: str, key: str, default: Any = None) -> Any:
@@ -183,7 +238,7 @@ def _get_token() -> str:
     token_env = "HERMES_A2A_TOKEN"
     if isinstance(server, dict):
         token_env = str(server.get("token_env") or token_env).strip() or token_env
-    return str(os.getenv(token_env, "")).strip()
+    return _get_env_value(token_env)
 
 
 def _require_bearer_auth() -> bool:
@@ -1079,6 +1134,12 @@ def _wrap_protected_route(route: BaseRoute) -> BaseRoute:
     )
 
 
+
+async def _extended_agent_card_response(request: Request):
+    return JSONResponse(_card_to_dict(_build_extended_agent_card()))
+
+
+
 def build_app(llm: Any | None = None):
     handler = _build_request_handler(llm=llm)
     card = _build_agent_card()
@@ -1092,6 +1153,16 @@ def build_app(llm: Any | None = None):
     ):
         routes: list[BaseRoute] = []
         routes.extend(_build_agent_card_routes(card))
+        routes.append(
+            _wrap_protected_route(
+                Route(
+                    path="/extendedAgentCard",
+                    endpoint=_extended_agent_card_response,
+                    methods=["GET", "HEAD"],
+                    name="handle_authenticated_agent_card",
+                )
+            )
+        )
         rest_routes = create_rest_routes(
             handler,
             context_builder=_HermesA2AContextBuilder(),
@@ -1102,7 +1173,11 @@ def build_app(llm: Any | None = None):
             context_builder=_HermesA2AContextBuilder(),
         )
         routes.extend(_wrap_protected_route(route) for route in rpc_routes)
-        routes.extend(_wrap_protected_route(route) for route in rest_routes)
+        routes.extend(
+            _wrap_protected_route(route)
+            for route in rest_routes
+            if getattr(route, "path", "") != "/extendedAgentCard"
+        )
         app = Starlette(routes=routes)
         app.state.a2a_handler = handler
         return app
@@ -1378,7 +1453,7 @@ def _extract_image_paths_from_user_content(content: str | list[dict[str, Any]]) 
             continue
         if not parsed.scheme:
             path = Path(url)
-            if path.exists() and path.is_file():
+            if path.is_absolute() or (path.exists() and path.is_file()):
                 paths.append(str(path))
     return paths, cleanup_paths
 
@@ -2476,24 +2551,42 @@ async def _call_task_method(agent_address: str, token: str, method: str, request
         await httpx_client.aclose()
 
 
+def _iter_peer_configs() -> list[dict[str, Any]]:
+    peers = _load_config().get("peers") or []
+    return [peer for peer in peers if isinstance(peer, dict)]
+
+
+def _find_peer_config(peer_name: str = "", agent_address: str = "") -> dict[str, Any] | None:
+    normalized_name = str(peer_name or "").strip()
+    normalized_address = _normalize_agent_address(agent_address)
+
+    if normalized_name:
+        for peer in _iter_peer_configs():
+            if str(peer.get("name", "")).strip() == normalized_name:
+                return peer
+
+    if normalized_address:
+        for peer in _iter_peer_configs():
+            if _normalize_agent_address(str(peer.get("url") or "")) == normalized_address:
+                return peer
+
+    return None
+
+
 def _resolve_peer_agent_address(peer_name: str) -> str:
-    if not peer_name:
+    peer = _find_peer_config(peer_name=peer_name)
+    if not peer:
         return ""
-    for peer in (_load_config().get("peers") or []):
-        if isinstance(peer, dict) and str(peer.get("name", "")).strip() == peer_name:
-            return str(peer.get("url") or "").strip()
-    return ""
+    return _normalize_agent_address(str(peer.get("url") or ""))
 
 
-def _resolve_peer_token(peer_name: str) -> str:
-    if not peer_name:
+def _resolve_peer_token(peer_name: str = "", agent_address: str = "") -> str:
+    peer = _find_peer_config(peer_name=peer_name, agent_address=agent_address)
+    if not peer:
         return ""
-    for peer in (_load_config().get("peers") or []):
-        if isinstance(peer, dict) and str(peer.get("name", "")).strip() == peer_name:
-            env_name = str(peer.get("token_env") or "").strip()
-            if env_name:
-                return str(os.getenv(env_name, "")).strip()
-            break
+    env_name = str(peer.get("token_env") or "").strip()
+    if env_name:
+        return _get_env_value(env_name)
     return ""
 
 
@@ -2664,6 +2757,7 @@ class _HermesA2AAdapter(BasePlatformAdapter):
     def __init__(self, config: PlatformConfig) -> None:
         from gateway.config import Platform
 
+        _ensure_a2a_platform_registered()
         super().__init__(config, platform=Platform("a2a"))
         self._server_task: asyncio.Task | None = None
         self._server_app: Any | None = None
@@ -3065,11 +3159,17 @@ def get_extended_agent_card(args: dict, **_: Any) -> str:
 
 
 def _resolve_task_target(args: dict) -> tuple[str, str, str]:
-    agent_address = str(args.get("agent_address") or "").strip()
+    agent_address = _normalize_agent_address(str(args.get("agent_address") or ""))
     peer_name = str(args.get("peer_name") or "").strip()
     if not agent_address:
         agent_address = _resolve_peer_agent_address(peer_name)
-    token = str(args.get("token") or "").strip() or _resolve_peer_token(peer_name) or str(os.getenv("A2A_DEFAULT_TOKEN", "")).strip()
+    token = str(args.get("token") or "").strip()
+    if not token:
+        peer_address = _resolve_peer_agent_address(peer_name) if peer_name else ""
+        if peer_name and peer_address and peer_address == agent_address:
+            token = _resolve_peer_token(peer_name=peer_name)
+        else:
+            token = _resolve_peer_token(agent_address=agent_address)
     return agent_address, token, peer_name
 
 
@@ -3370,13 +3470,9 @@ def delete_task_push_notification_config(args: dict, **_: Any) -> str:
 
 
 def send_a2a_message(args: dict, **_: Any) -> str:
-    agent_address = str(args.get("agent_address") or "").strip()
-    peer_name = str(args.get("peer_name") or "").strip()
-    if not agent_address:
-        agent_address = _resolve_peer_agent_address(peer_name)
+    agent_address, token, _peer_name = _resolve_task_target(args)
     if not agent_address:
         return _serialize_result({"success": False, "error": "agent_address (or peer_name) is required"})
-    token = str(args.get("token") or "").strip() or _resolve_peer_token(peer_name) or str(os.getenv("A2A_DEFAULT_TOKEN", "")).strip()
 
     async def _run() -> dict[str, Any]:
         httpx_client, client = await _build_outbound_client(agent_address, token)
@@ -3409,13 +3505,9 @@ def send_a2a_message(args: dict, **_: Any) -> str:
 
 
 def call_a2a_agent_stream(args: dict, **_: Any) -> str:
-    agent_address = str(args.get("agent_address") or "").strip()
-    peer_name = str(args.get("peer_name") or "").strip()
-    if not agent_address:
-        agent_address = _resolve_peer_agent_address(peer_name)
+    agent_address, token, _peer_name = _resolve_task_target(args)
     if not agent_address:
         return _serialize_result({"success": False, "error": "agent_address (or peer_name) is required"})
-    token = str(args.get("token") or "").strip() or _resolve_peer_token(peer_name) or str(os.getenv("A2A_DEFAULT_TOKEN", "")).strip()
 
     async def _run() -> dict[str, Any]:
         client_timeout = _coerce_positive_seconds(args.get("timeout")) or _outbound_client_timeout_seconds()
@@ -3470,17 +3562,9 @@ def call_a2a_agent_stream(args: dict, **_: Any) -> str:
 
 
 def call_a2a_agent(args: dict, **_: Any) -> str:
-    agent_address = str(args.get("agent_address") or "").strip()
-    peer_name = str(args.get("peer_name") or "").strip()
-    if not agent_address:
-        agent_address = _resolve_peer_agent_address(peer_name)
+    agent_address, token, _peer_name = _resolve_task_target(args)
     if not agent_address:
         return json.dumps({"success": False, "error": "agent_address (or peer_name) is required"})
-    token = str(args.get("token") or "").strip()
-    if not token:
-        token = _resolve_peer_token(peer_name)
-    if not token:
-        token = str(os.getenv("A2A_DEFAULT_TOKEN", "")).strip()
 
     async def _run() -> dict[str, Any]:
         client_timeout = _outbound_client_timeout_seconds()

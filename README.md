@@ -22,6 +22,7 @@ Relevant config flags in `plugins/hermes_a2a/config.yaml`:
 - `server.allow_anonymous_agent_card`: default `true`
 - `server.fail_start_without_token`: default `true`
 - `server.token_env`: default `HERMES_A2A_TOKEN`
+- `peers[].token_env`: per-peer outbound bearer token source, for example `XIAOXIA_A2A_TOKEN`
 
 If `require_bearer_auth=true` and `fail_start_without_token=true`, startup fails when the token env is missing.
 
@@ -87,6 +88,14 @@ Optional endpoint overrides:
 - `HERMES_A2A_REMOTE_ADDR`
 
 ## Recommended usage
+
+Outbound auth resolution is peer-scoped:
+
+- explicit tool arg `token` wins
+- otherwise the plugin resolves the target peer from `peer_name` or matching `agent_address`
+- then reads only that peer's `token_env`
+- there is no global outbound default token fallback
+- if you call a raw `agent_address` that does not match any configured peer, pass `token` explicitly
 
 - Quick one-shot remote call:
   use `call_a2a_agent`

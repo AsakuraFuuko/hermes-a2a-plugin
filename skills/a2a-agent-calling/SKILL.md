@@ -1,52 +1,196 @@
 # A2A Agent Calling
 
-Use `discover_agent_card` to inspect a remote A2A agent first.
-Use `get_extended_agent_card` when you need the protected extended card, especially with signature verification.
-Use `call_a2a_agent` for the fastest path when you only want the final result.
-Use `get_task_status`, `cancel_task`, `list_tasks`, and `subscribe_to_task` when the remote task may run longer or when you need task-level visibility.
-Use `create_task_push_notification_config`, `get_task_push_notification_config`, `list_task_push_notification_configs`, and `delete_task_push_notification_config` to manage task push notification configs.
+Use this skill when you need to call another A2A agent through the `hermes_a2a`
+plugin.
+
+## Targeting
+
+Prefer `peer_name` when the peer is configured in `plugins/hermes_a2a/config.yaml`.
+Use `agent_address` only when calling a raw endpoint directly.
+
+Auth resolution is peer-scoped:
+
+- explicit `token` wins
+- otherwise the plugin resolves auth from `peer_name`
+- otherwise it tries to match the configured peer by `agent_address`
+- there is no global outbound default token fallback
+
+If you call a raw `agent_address` that does not match a configured peer, pass
+`token` explicitly.
+
+## Tool Index
+
+### Discovery and inspection
+
+- `discover_agent_card`
+  fetch the public agent card from `agent_address`
+- `get_extended_agent_card`
+  fetch the protected extended card; supports `peer_name`, `token`,
+  `verify_signature`, and `signature_secret`
+
+### Task creation and execution
+
+- `call_a2a_agent`
+  send one request and wait for the remote task to finish; best for short tasks
+- `call_a2a_agent_stream`
+  send one request, collect stream events, and still wait for terminal state;
+  supports `timeout`
+- `send_a2a_message`
+  send once and return early with `task_id` and `context_id`; best for long tasks
+
+### Task lifecycle
+
+- `get_task_status`
+  fetch the latest state of a remote task
+- `list_tasks`
+  inspect visible tasks with filters such as `context_id`, `status`,
+  `page_size`, `page_token`, `history_length`, `status_timestamp_after`,
+  `include_artifacts`
+- `subscribe_to_task`
+  stream live updates for one task
+- `cancel_task`
+  cancel a remote task
+
+### Push notification configs
+
+- `create_task_push_notification_config`
+- `get_task_push_notification_config`
+- `list_task_push_notification_configs`
+- `delete_task_push_notification_config`
+
+Use these only when the remote agent supports push notifications and you need a
+callback-driven flow.
+
+## Common Arguments
+
+- `peer_name`
+  preferred logical target, for example `cocoa`, `rize`, `chiya`, `syaro`
+- `agent_address`
+  raw endpoint such as `http://127.0.0.1:18803`
+- `task_query`
+  text prompt for the remote agent
+- `task_id`
+  existing remote task identifier
+- `context_id`
+  conversation context to continue
+- `token`
+  bearer token when peer config cannot resolve auth
+- `file_paths`
+  local files converted into A2A parts automatically
+- `parts`
+  structured parts using `text`, `raw`, `url`, `data`, `filename`,
+  `media_type`, `metadata`
+
+## How To Choose The Right Tool
+
+### Short, synchronous task
+
+Use `call_a2a_agent`.
 
 Examples:
-- `agent_address`: `http://127.0.0.1:18800`
+
+- quick confirmation
+- short summary
+- one small follow-up question
+
+Important:
+
+- this waits until the remote task reaches terminal state
+- it is not suitable for long searches, deep research, or report writing
+- it is bounded by the plugin runtime client timeout
+
+### Short task, but you want events
+
+Use `call_a2a_agent_stream`.
+
+Use this when you want streamed intermediate events and a final response in one
+call. It still blocks until the task completes or the timeout expires.
+
+### Long-running task
+
+Use `send_a2a_message`, then keep the returned `task_id`.
+
+Recommended flow:
+
+1. `send_a2a_message`
+2. keep `task_id`
+3. `subscribe_to_task` for live progress if useful
+4. fall back to `get_task_status` if the stream times out
+5. use `list_tasks` if you need broader task inspection
+
+Examples:
+
+- web search
+- multi-step analysis
+- long report generation
+- anything likely to run past the synchronous timeout window
+
+### Remote debugging or diagnosis
+
+Start with:
+
+1. `discover_agent_card`
+2. `get_extended_agent_card` if auth or signatures matter
+3. `list_tasks` or `get_task_status` for task-side inspection
+
+## Practical Patterns
+
+### One-shot call by peer name
+
+- `peer_name`: `syaro`
 - `task_query`: `Summarize this text`
 
-If a peer name is configured, `peer_name` can be used instead of `agent_address`.
-`list_tasks` uses remote task filters such as `context_id`, `status`, and pagination fields.
-Push notification configs use `task_id`, `id`, `url`, `push_token`, and optional `authentication`.
-Protected remote endpoints usually need a `token` argument that matches the remote `HERMES_A2A_TOKEN`.
-Sending tools now also accept:
+### Long task by peer name
 
-- `file_paths`:
-  local file paths that are converted into A2A parts
-- `parts`:
-  structured parts using `text`, `raw`, `url`, `data`, `filename`, `media_type`, `metadata`
-- `verify_signature` + `signature_secret`:
-  strict verification for `get_extended_agent_card`
+1. call `send_a2a_message` with `peer_name`
+2. capture `task_id`
+3. use `subscribe_to_task`
+4. if needed, fall back to `get_task_status`
 
-Recommended patterns:
+### File-based task
 
-- One-shot call:
-  `call_a2a_agent`
-- File-based task creation:
-  `send_a2a_message` with `file_paths`
-- Structured multi-part call:
-  `call_a2a_agent` or `call_a2a_agent_stream` with `parts`
-- Long task:
-  trigger once, keep `task_id`, then use `subscribe_to_task`; if the stream times out, fall back to `get_task_status`
-- Debugging:
-  `discover_agent_card` or `get_extended_agent_card` first, then `list_tasks` or `get_task_status`
-- Push callback flow:
-  create the push config before waiting on the task output
+Use `file_paths` with:
 
-Common failures:
+- `send_a2a_message`
+- `call_a2a_agent`
+- `call_a2a_agent_stream`
 
-- `401` or `403`:
-  missing or wrong bearer token
-- `Task not found`:
-  task id belongs to another gateway instance or older process
-- `Push notifications are not supported by the agent`:
-  remote card does not advertise `pushNotifications=true`
-- signature verification failure:
-  the remote extended card was fetched, but the supplied `signature_secret` did not validate the signature
-- subscribe timeout with only `Working...`:
-  the task may still finish; confirm via `get_task_status`
+### Structured multi-part task
+
+Use `parts` with:
+
+- `call_a2a_agent`
+- `call_a2a_agent_stream`
+- `send_a2a_message`
+
+### Signed extended card verification
+
+Use `get_extended_agent_card` with:
+
+- `verify_signature=true`
+- `signature_secret=<secret>`
+
+## Failure Hints
+
+- `401 Missing bearer token`
+  no bearer token was sent to a protected endpoint
+- `403 Invalid bearer token`
+  bearer token was sent but did not match the remote expectation
+- `agent_address (or peer_name) is required`
+  neither target form was provided
+- `Task not found`
+  the task belongs to another gateway instance, another peer, or an older process
+- `Push notifications are not supported by the agent`
+  the remote card does not advertise `pushNotifications=true`
+- `extended agent card signature verification failed`
+  the supplied `signature_secret` did not validate the remote signature
+- `subscribe_to_task timed out`
+  the task may still complete; confirm with `get_task_status`
+
+## Team Guidance
+
+For Rabbit House style collaboration:
+
+- use `call_a2a_agent` only for short requests
+- use `send_a2a_message` plus task follow-up for search, analysis, and report work
+- prefer `peer_name` over raw `agent_address` when peers are already configured
